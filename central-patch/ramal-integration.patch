@@ -1,0 +1,106 @@
+diff -ruN a/src/Central.Api/Config/CentralOptions.cs b/src/Central.Api/Config/CentralOptions.cs
+--- a/src/Central.Api/Config/CentralOptions.cs	2026-11-22 22:46:23.625777975 -0300
++++ b/src/Central.Api/Config/CentralOptions.cs	2026-11-23 08:07:40.358304238 -0300
+@@ -18,6 +18,9 @@
+     public double MediaFailureRate { get; init; } = 0.0;
+     public int MediaTimeoutMs { get; init; } = 3000;
+ 
++    // Serviço de Ramal (Java). Definido = substitui a mídia simulada (autorização + compensação entre serviços)
++    public string? RamalServiceUrl { get; init; }
++
+     // Regras de chamada
+     public int RingTimeoutSeconds { get; init; } = 30;
+     public int ConnectingStaleSeconds { get; init; } = 15;
+@@ -50,6 +53,7 @@
+             MediaLatencyMs = Int("MEDIA_LATENCY_MS", d.MediaLatencyMs),
+             MediaFailureRate = Dbl("MEDIA_FAILURE_RATE", d.MediaFailureRate),
+             MediaTimeoutMs = Int("MEDIA_TIMEOUT_MS", d.MediaTimeoutMs),
++            RamalServiceUrl = Env("RAMAL_SERVICE_URL"),
+             RingTimeoutSeconds = Int("RING_TIMEOUT_SECONDS", d.RingTimeoutSeconds),
+             ConnectingStaleSeconds = Int("CONNECTING_STALE_SECONDS", d.ConnectingStaleSeconds),
+             SipEnabled = Env("SIP_ENABLED") is { } se && se.Equals("true", StringComparison.OrdinalIgnoreCase),
+diff -ruN a/src/Central.Api/Media/RamalHttpClient.cs b/src/Central.Api/Media/RamalHttpClient.cs
+--- a/src/Central.Api/Media/RamalHttpClient.cs	1969-12-31 21:00:00.000000000 -0300
++++ b/src/Central.Api/Media/RamalHttpClient.cs	2026-11-23 08:07:40.106304249 -0300
+@@ -0,0 +1,59 @@
++namespace Central.Api.Media;
++
++/// <summary>
++/// Cliente do Serviço de Ramal (Java), usado no lugar da mídia simulada quando RAMAL_SERVICE_URL está definido.
++/// Abrir a sessão = o ramal autoriza e reserva a chamada (passo da saga).
++/// Liberar = compensação, idempotente.
++/// Qualquer recusa (ramal inexistente, bloqueado, ocupado) ou indisponibilidade vira MediaUnavailableException,
++/// e o CallWorker compensa exatamente como já fazia com a mídia simulada.
++/// </summary>
++public sealed class RamalHttpClient(IHttpClientFactory httpFactory, ILogger<RamalHttpClient> log) : IMediaClient
++{
++    public const string HttpClientName = "ramal";
++
++    public async Task<string> OpenSessionAsync(string callId, string caller, string callee, CancellationToken ct)
++    {
++        var http = httpFactory.CreateClient(HttpClientName);
++        HttpResponseMessage response;
++        try
++        {
++            response = await http.PostAsJsonAsync("sessions", new RamalOpenRequest(callId, caller, callee), ct);
++        }
++        catch (HttpRequestException ex)
++        {
++            throw new MediaUnavailableException($"Serviço de ramal indisponível: {ex.Message}");
++        }
++        catch (TaskCanceledException) when (!ct.IsCancellationRequested)
++        {
++            throw new MediaUnavailableException("Serviço de ramal não respondeu a tempo.");
++        }
++
++        using (response)
++        {
++            if (response.IsSuccessStatusCode)
++            {
++                var body = await response.Content.ReadFromJsonAsync<RamalSessionResponse>(ct);
++                var session = body?.SessionId ?? $"ramal-{callId}";
++                log.LogInformation("Ramal autorizou {Caller}->{Callee} (chamada {CallId}, sessão {Session})",
++                    caller, callee, callId, session);
++                return session;
++            }
++
++            var detail = await response.Content.ReadAsStringAsync(ct);
++            throw new MediaUnavailableException(
++                $"Ramal recusou a chamada {callId} ({(int)response.StatusCode}): {detail}");
++        }
++    }
++
++    public async Task ReleaseSessionAsync(string callId, CancellationToken ct)
++    {
++        var http = httpFactory.CreateClient(HttpClientName);
++        using var response = await http.DeleteAsync($"sessions/{Uri.EscapeDataString(callId)}", ct);
++        response.EnsureSuccessStatusCode();
++        log.LogInformation("Sessão da chamada {CallId} liberada no serviço de ramal", callId);
++    }
++}
++
++internal sealed record RamalOpenRequest(string CallId, string Caller, string Callee);
++
++internal sealed record RamalSessionResponse(string? SessionId);
+diff -ruN a/src/Central.Api/Program.cs b/src/Central.Api/Program.cs
+--- a/src/Central.Api/Program.cs	2026-11-22 22:46:23.626072752 -0300
++++ b/src/Central.Api/Program.cs	2026-11-23 08:07:40.494304232 -0300
+@@ -25,7 +25,17 @@
+     else cfg.RegionEndpoint = Amazon.RegionEndpoint.GetBySystemName(options.AwsRegion);
+     return new AmazonSQSClient(cfg);             // credenciais via AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY
+ });
+-builder.Services.AddSingleton<IMediaClient, SimulatedMediaClient>();
++if (options.RamalServiceUrl is { } ramalUrl)
++{
++    // Serviço de Ramal (Java): autoriza/reserva a chamada e é compensado se ela falhar
++    builder.Services.AddHttpClient(RamalHttpClient.HttpClientName, c =>
++    {
++        c.BaseAddress = new Uri(ramalUrl.TrimEnd('/') + "/");
++        c.Timeout = TimeSpan.FromSeconds(30);
++    });
++    builder.Services.AddSingleton<IMediaClient, RamalHttpClient>();
++}
++else builder.Services.AddSingleton<IMediaClient, SimulatedMediaClient>();
+ builder.Services.AddSingleton<CallService>();
+ if (options.SipEnabled)
+ {

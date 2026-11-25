@@ -1,0 +1,27 @@
+# Toda a configuração vem de variáveis de ambiente (exigência do enunciado).
+server:
+  port: ${PORT:8080}
+  shutdown: graceful
+
+spring:
+  application:
+    name: ramal
+  datasource:
+    url: jdbc:postgresql://${DB_HOST:localhost}:${DB_PORT:5432}/${DB_NAME:ramal}
+    username: ${DB_USER:ramal}
+    password: ${DB_PASSWORD:ramal}
+  flyway:
+    enabled: true
+    # O banco pode ainda não existir quando o app sobe (ex.: db-init rodando em paralelo
+    # no MiniStack, ou Postgres subindo no compose): tenta por ~2,5 min antes de desistir.
+    connect-retries: 30
+    connect-retries-interval: 5s
+  lifecycle:
+    timeout-per-shutdown-phase: 20s
+
+ramal:
+  # Dependência instável simulada (R5): permite repetir os cenários F1/F7 da Central
+  # agora atravessando a rede até um serviço de verdade.
+  chaos:
+    latency-ms: ${CHAOS_LATENCY_MS:0}
+    failure-rate: ${CHAOS_FAILURE_RATE:0}

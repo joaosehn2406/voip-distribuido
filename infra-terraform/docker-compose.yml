@@ -1,0 +1,25 @@
+# MiniStack em localhost:4566.
+# O docker.sock montado faz o ECS rodar containers de verdade e o RDS subir um Postgres real.
+# Tasks ECS e o Postgres entram na rede "sip-local", então se enxergam pelo nome/IP.
+services:
+  ministack:
+    image: ministackorg/ministack:1.5.43   # mesma versão do compose da Auditoria
+    container_name: ministack
+    ports:
+      - "4566:4566"
+    environment:
+      DOCKER_NETWORK: sip-local
+      PERSIST_STATE: "1"            # mantém os recursos se o container reiniciar
+      STATE_DIR: /var/lib/ministack
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ministack-state:/var/lib/ministack
+    networks:
+      - sip-local
+
+volumes:
+  ministack-state:
+
+networks:
+  sip-local:
+    name: sip-local
