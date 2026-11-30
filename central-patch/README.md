@@ -1,21 +1,23 @@
 # Patches da Central
 
-Três patches, aplicados **nesta ordem** na raiz do repositório da Central. Todos são desligados por padrão: sem as variáveis, a Central se comporta como hoje.
+Quatro patches, aplicados **nesta ordem** na raiz do repositório da Central. Os três primeiros são desligados por padrão (sem as variáveis, a Central se comporta como antes); o quarto corrige problemas apontados na análise de preparação da defesa.
 
 | Patch | Liga com | O que faz |
 |---|---|---|
 | `ramal-integration.patch` | `RAMAL_SERVICE_URL` | autoriza cada chamada no Serviço de Ramal (Java) |
 | `audio-on-demand.patch` | `AUDIO_RELAY_ENABLED=true` | passo de áudio na saga (era uma task ECS por chamada; o patch 3 troca pelos nós de mídia) |
 | `media-nodes.patch` | `AUDIO_RELAY_ENABLED=true` + `AUDIO_NODES_TABLE` | **desenho final**: Scan na tabela `media-nodes` do DynamoDB e sessão no nó com mais portas livres (`media-1`/`media-2`) |
+| `defesa-correcoes.patch` | `SNS_TOPIC_ARN` (fanout) + sempre ativo | fanout pelo SNS, liberação remota durável, resultado do BYE sob lock, SIP mais seguro e com retransmissão (seção 4) |
 
 ```bash
 git apply caminho/para/ramal-integration.patch
 git apply caminho/para/audio-on-demand.patch
 git apply caminho/para/media-nodes.patch
-dotnet build && dotnet test        # 23 testes
+git apply caminho/para/defesa-correcoes.patch
+dotnet build && dotnet test        # 34 testes
 ```
 
-Conferido do zero: `CentralVoip-main.zip` + os três patches gera exatamente o código da pasta `CentralVoip/`.
+Conferido do zero: `CentralVoip-main.zip` + os quatro patches gera exatamente o código da pasta `CentralVoip/`.
 
 ## 1. Integração com o Serviço de Ramal
 
@@ -94,3 +96,25 @@ reserva ramais (banco) → autoriza no ramal (HTTP) → Scan media-nodes + PUT n
 | testes | `MediaNodeTests` (7: escolha do nó, item incompleto, fallback, nenhum nó vivo, chamada que acaba no meio, prazo do PUT) |
 
 Variáveis (o Terraform preenche quando `media.enabled = true`): `AUDIO_RELAY_ENABLED`, `AUDIO_NODES_TABLE` (`media-nodes`), `AUDIO_NODE_STALE_SECONDS` (15), `AUDIO_START_TIMEOUT_MS` (3000). As variáveis `AUDIO_CLUSTER`, `AUDIO_TASK_DEFINITION` etc. do patch 2 deixam de existir.
+
+## 4. Correções da análise de defesa (25/11)
+
+Cada linha cita o problema da análise (`Analise_Completa_VoIP_e_Preparacao_Defesa.md`, seção 10).
+
+| Arquivo | Mudança | Problema |
+|---|---|---|
+| `Workers/OutboxPublisher.cs`, `Program.cs`, `Config/CentralOptions.cs`, `Central.Api.csproj` | com `SNS_TOPIC_ARN`, a outbox publica **uma vez** no tópico SNS `chamadas-encerradas`; o SNS entrega uma cópia para cada serviço interessado (Auditoria e Ramal, cada um com a sua fila). Sem a variável, continua publicando direto na fila. `AWSSDK.SimpleNotificationService` | P01, P02 |
+| `Domain/CallService.cs` | a intenção de liberar o ramal e o nó de mídia vai para `pending_releases` **na mesma transação** de `CompleteAsync`/`FailAsync`. A primeira tentativa é logo depois do commit (deu certo, apaga a linha); se o processo cair no meio, o sweep de qualquer réplica refaz em 15 s. Antes a linha só era gravada quando a tentativa falhava, e um crash entre o commit e o DELETE deixava a sessão aberta no ramal para sempre | P05 / T01 |
+| `Domain/CallService.cs` | `HangupAsync` decide answered/missed **com a linha travada** (`SELECT … FOR UPDATE`): um answer que commitou antes não vira `missed` | P10 / T08 |
+| `Domain/CallService.cs` | `ended_at` vem do relógio do banco (`clock_timestamp()` depois do lock), o mesmo de `started_at`/`answered_at`: o evento nunca sai com `endedAt` antes de `answeredAt` | P20 / T37 |
+| `Domain/CallService.cs` | `callId` com o UUID inteiro (antes: 8 hex = 32 bits por dia) | ID truncado |
+| `Sip/SipProxy.cs` | BYE, re-INVITE, UPDATE, ACK só dos dois lados do diálogo (terceiro recebe 403 e nada acontece); CANCEL só do chamador; INVITE só do endereço IP em que o chamador se registrou | P07, P08 (parcial) / T33 |
+| `Sip/SipProxy.cs` | transação SIP com a última resposta guardada: uma retransmissão (resposta perdida no UDP) recebe a mesma resposta de novo, sem repetir o efeito (RFC 3261, 17.2) | P09 / T34 |
+| `Sip/SipProxy.cs` | BYE/200/CANCEL que chegam com o banco fora não se perdem: o comando é repetido com backoff por até 10 min (o diálogo SIP já acabou para os ramais) | P06 / T02 |
+| `Media/AudioRelay.cs` | PUT sem resposta válida (prazo estourado, conexão caída, resposta ilegível) = alocação **ambígua**: a Central manda DELETE em segundo plano para aquele nó (o nó guarda a marca e recusa o PUT atrasado) | P11 / T19 |
+| `Media/MediaNodes.cs` | heartbeat "do futuro" além da tolerância também é descartado | T22 |
+| `contracts/` | `callId` com `maxLength` 1024; README explica o fanout | P19 |
+| `Workers/RamalScaler.cs`, `Program.cs`, `Config/CentralOptions.cs`, `Central.Api.csproj` | escala do serviço de Ramal pela demanda (`RAMAL_SCALER_*`): uma réplica por conversa em andamento, entre mínimo e máximo, via `ecs:UpdateService`; uma réplica da Central decide por vez (advisory lock). `AWSSDK.ECS` | Ramal sob demanda |
+| `Media/RamalHttpClient.cs` | repete o `POST /sessions` (idempotente) em 502/504 ou conexão recusada: réplica do Ramal ainda subindo atrás do balanceador | escala sem perder chamada |
+| `Sip/SipProxy.cs` | conversa atendida não tem limite de duração: a limpeza de diálogos esquecidos só pega os nunca atendidos (antes apagava qualquer um com mais de 12 h) | conversa sem limite |
+| testes | +11: BYE de terceiro recusado, retransmissão repetindo a resposta, INVITE de outro IP, heartbeat do futuro, cancelamento da alocação ambígua, réplicas do Ramal pela demanda (6 casos). **34 testes** | |

@@ -12,6 +12,9 @@ public sealed class CentralOptions
     public string? AwsEndpointUrl { get; init; }
     public string? SqsQueueUrl { get; init; }
     public string SqsQueueName { get; init; } = "call-completed";
+    // Tópico SNS (fanout): definido = a outbox publica UMA vez no tópico e cada serviço interessado
+    // (Auditoria, Ramal) recebe a sua cópia na própria fila. Vazio = publica direto na fila SQS (como antes).
+    public string? SnsTopicArn { get; init; }
 
     // Dependência instável simulada (serviço de mídia) — R5
     public int MediaLatencyMs { get; init; } = 200;
@@ -28,6 +31,16 @@ public sealed class CentralOptions
     public string AudioNodesTable { get; init; } = "media-nodes";      // tabela DynamoDB dos heartbeats
     public int AudioNodeStaleSeconds { get; init; } = 15;              // heartbeat mais velho que isso = nó morto
     public int AudioStartTimeoutMs { get; init; } = 3000;              // prazo para alocar a sessão; passou, compensa
+
+    // Escala do serviço de Ramal pela demanda (a Central muda o desiredCount do serviço ECS do Ramal)
+    public bool RamalScalerEnabled { get; init; }
+    public string RamalScalerCluster { get; init; } = "";
+    public string RamalScalerService { get; init; } = "ramal";
+    public int RamalScalerMin { get; init; } = 1;
+    public int RamalScalerMax { get; init; } = 3;
+    public int RamalScalerCallsPerTask { get; init; } = 1;          // 1 = uma réplica por conversa
+    public int RamalScalerScaleInSeconds { get; init; } = 60;       // demanda baixa por este tempo = desce
+    public int RamalScalerIntervalMs { get; init; } = 2000;
 
     // Regras de chamada
     public int RingTimeoutSeconds { get; init; } = 30;
@@ -59,6 +72,7 @@ public sealed class CentralOptions
             AwsEndpointUrl = Env("AWS_ENDPOINT_URL"),
             SqsQueueUrl = Env("SQS_QUEUE_URL"),
             SqsQueueName = Env("SQS_QUEUE_NAME") ?? d.SqsQueueName,
+            SnsTopicArn = Env("SNS_TOPIC_ARN"),
             MediaLatencyMs = Int("MEDIA_LATENCY_MS", d.MediaLatencyMs),
             MediaFailureRate = Dbl("MEDIA_FAILURE_RATE", d.MediaFailureRate),
             MediaTimeoutMs = Int("MEDIA_TIMEOUT_MS", d.MediaTimeoutMs),
@@ -67,6 +81,14 @@ public sealed class CentralOptions
             AudioNodesTable = Env("AUDIO_NODES_TABLE") ?? d.AudioNodesTable,
             AudioNodeStaleSeconds = Int("AUDIO_NODE_STALE_SECONDS", d.AudioNodeStaleSeconds),
             AudioStartTimeoutMs = Int("AUDIO_START_TIMEOUT_MS", d.AudioStartTimeoutMs),
+            RamalScalerEnabled = Bool("RAMAL_SCALER_ENABLED"),
+            RamalScalerCluster = Env("RAMAL_SCALER_CLUSTER") ?? d.RamalScalerCluster,
+            RamalScalerService = Env("RAMAL_SCALER_SERVICE") ?? d.RamalScalerService,
+            RamalScalerMin = Int("RAMAL_SCALER_MIN", d.RamalScalerMin),
+            RamalScalerMax = Int("RAMAL_SCALER_MAX", d.RamalScalerMax),
+            RamalScalerCallsPerTask = Int("RAMAL_SCALER_CALLS_PER_TASK", d.RamalScalerCallsPerTask),
+            RamalScalerScaleInSeconds = Int("RAMAL_SCALER_SCALE_IN_SECONDS", d.RamalScalerScaleInSeconds),
+            RamalScalerIntervalMs = Int("RAMAL_SCALER_INTERVAL_MS", d.RamalScalerIntervalMs),
             RingTimeoutSeconds = Int("RING_TIMEOUT_SECONDS", d.RingTimeoutSeconds),
             ConnectingStaleSeconds = Int("CONNECTING_STALE_SECONDS", d.ConnectingStaleSeconds),
             SipEnabled = Env("SIP_ENABLED") is { } se && se.Equals("true", StringComparison.OrdinalIgnoreCase),

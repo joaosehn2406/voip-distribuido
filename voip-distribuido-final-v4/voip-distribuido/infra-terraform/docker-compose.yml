@@ -1,0 +1,17 @@
+# Só o MiniStack (fluxo manual: docker compose up -d aqui e depois terraform apply).
+# O sistema inteiro com um comando está em ../docker-compose.yml (docker compose up -d na pasta de cima).
+# Mesmo projeto ("voip") e mesma definição: os dois arquivos mexem no MESMO container ministack.
+name: voip
+
+services:
+  ministack:
+    extends:
+      file: ../docker-compose.yml
+      service: ministack
+
+volumes:
+  ministack-state:
+
+networks:
+  sip-local:
+    name: sip-local

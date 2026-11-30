@@ -22,14 +22,16 @@ done
 LISTA=$(printf "'%s'," "${IDS[@]}" | sed 's/,$//')
 pendentes() { local n=0 id; for id in "${IDS[@]}"; do n=$((n + $(sql_value "SELECT count(*) FROM outbox WHERE published_at IS NULL AND body LIKE '%$id%'"))); done; echo "$n"; }
 
-IP=$(docker inspect -f '{{(index .NetworkSettings.Networks "sip-local").IPAddress}}' ministack)
+IP=$(ministack_ip)
+[ -n "$IP" ] || { falha "MiniStack nao esta conectado a sip-local antes do F6"; fim; }
 echo "$IP" > /tmp/voip-demo-ministack-ip
-volta() { docker network connect --ip "$IP" sip-local ministack 2>/dev/null; }
+volta() { reconectar_ministack "$IP"; }
 trap volta EXIT   # se o script for interrompido, o MiniStack volta para a rede
 
 T=$(agora)
 passo "Provocando: docker network disconnect sip-local ministack (IP $IP)"
-docker network disconnect sip-local ministack && info "broker fora do ar às $(date +%H:%M:%S)"
+if ! docker network disconnect sip-local ministack; then falha "MiniStack nao saiu da rede sip-local"; fim; fi
+info "broker fora do ar às $(date +%H:%M:%S)"
 PARADA=$SECONDS
 
 passo "Desligando as 3 chamadas com o broker fora (a Central responde direto, sem o MiniStack)"
@@ -47,14 +49,18 @@ logs_since auditoria-consumer "$T" | grep -E "receive failed" | tail -2 | sed 's
 logs_since media-1 "$T" | grep -E "heartbeat falhou" | tail -1 | sed 's/^/   /'
 P=$(pendentes); [ "$P" = 3 ] && ok "eventos continuam na outbox, nada perdido ($P)" || falha "outbox: esperava 3 pendentes (veio $P)"
 
-passo "Broker de volta: docker network connect --ip $IP sip-local ministack"
-volta && trap - EXIT && info "broker de volta às $(date +%H:%M:%S)"
+passo "Broker de volta: recuperando IP $IP na rede sip-local"
+if ! volta; then falha "MiniStack nao voltou a rede sip-local"; fim; fi
+trap - EXIT
+info "broker de volta às $(date +%H:%M:%S)"
+espera "MiniStack respondendo no Windows" 20 curl -sf "$MINISTACK_URL/_ministack/health" || fim
 
 _drenou() { [ "$(pendentes)" = 0 ]; }
-espera "outbox drenada (os 3 eventos publicados)" 120 _drenou
-for ID in "${IDS[@]}"; do espera "Auditoria gravou $ID" 120 na_auditoria "$ID"; done
+espera "outbox drenada (os 3 eventos publicados)" 120 _drenou || fim
+for ID in "${IDS[@]}"; do espera "Auditoria gravou $ID" 120 na_auditoria "$ID" || fim; done
+for ID in "${IDS[@]}"; do espera "Ramal consumiu o evento de $ID (mesma publicação, outra fila)" 120 no_ramal "$ID" || fim; done
 _sem_pendencias() { [ "$(sql_value "SELECT count(*) FROM pending_releases WHERE call_id IN ($LISTA)")" = 0 ]; }
-espera "sessões no ramal liberadas (as liberações que falharam na queda foram refeitas)" 120 _sem_pendencias
+espera "sessões no ramal liberadas (as liberações que falharam na queda foram refeitas)" 120 _sem_pendencias || fim
 
 passo "Logs da volta"
 logs_since central "$T" | grep -E "restabelecida" | tail -1 | sed 's/^/   /'

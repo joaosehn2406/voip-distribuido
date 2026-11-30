@@ -58,9 +58,10 @@ public class SessionService {
         Optional<LockedExtension> secondRow = lockExtension(second);
 
         // 2. Mesma chamada de novo? Devolve a sessão existente, ou recusa se já foi compensada
+        //    ou se a mesma chave chegou com outros participantes (não é repetição, é outro pedido)
         Optional<CallSession> existing = findForUpdate(callId);
         if (existing.isPresent()) {
-            return reuse(existing.get());
+            return reuse(existing.get(), caller, callee);
         }
 
         // 3. Regras do cadastro
@@ -90,7 +91,7 @@ public class SessionService {
                 .update();
         CallSession session = findForUpdate(callId).orElseThrow();
         if (inserted == 0) {
-            return reuse(session);
+            return reuse(session, caller, callee);
         }
         log.info("Sessão aberta: chamada {} ({} -> {})", callId, caller, callee);
         return new OpenResult(session, true);
@@ -139,8 +140,14 @@ public class SessionService {
                 .list();
     }
 
-    private OpenResult reuse(CallSession session) {
+    private OpenResult reuse(CallSession session, String caller, String callee) {
         if ("open".equals(session.status())) {
+            if (!caller.equals(session.caller()) || !callee.equals(session.callee())) {
+                log.warn("Abertura recusada: chamada {} já está aberta para {} -> {}, pedido veio com {} -> {}",
+                        session.callId(), session.caller(), session.callee(), caller, callee);
+                throw new ApiException(HttpStatus.CONFLICT, "session_conflict",
+                        "A chamada " + session.callId() + " já está aberta com outros participantes.");
+            }
             return new OpenResult(session, false);
         }
         log.warn("Abertura recusada: chamada {} já foi liberada/compensada", session.callId());

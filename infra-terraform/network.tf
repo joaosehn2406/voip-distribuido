@@ -63,45 +63,57 @@ resource "aws_route_table_association" "public" {
   route_table_id = aws_route_table.public.id
 }
 
-# --- NAT (saída das subnets privadas) ---
+# --- NAT (saída das subnets privadas): um por AZ ---
+# As tasks não têm IP público e nada de fora chega nelas: só saem, pelo NAT da própria AZ.
+
+locals {
+  nat_count = var.enable_nat_gateway ? (var.nat_gateway_per_az ? length(local.azs) : 1) : 0
+}
 
 resource "aws_eip" "nat" {
-  count  = var.enable_nat_gateway ? 1 : 0
+  count  = local.nat_count
   domain = "vpc"
 
-  tags = { Name = "${local.name}-nat-eip" }
+  tags = { Name = "${local.name}-nat-eip-${local.azs[count.index]}" }
 }
 
 resource "aws_nat_gateway" "this" {
-  count = var.enable_nat_gateway ? 1 : 0
+  count = local.nat_count
 
-  allocation_id = aws_eip.nat[0].id
-  subnet_id     = aws_subnet.public[0].id
+  allocation_id = aws_eip.nat[count.index].id
+  subnet_id     = aws_subnet.public[count.index].id
 
-  tags = { Name = "${local.name}-nat" }
+  tags = { Name = "${local.name}-nat-${local.azs[count.index]}" }
 
   depends_on = [aws_internet_gateway.this]
 }
 
-# --- Rotas privadas ---
+# --- Rotas privadas: uma tabela por AZ ---
 
 resource "aws_route_table" "private" {
+  count = length(local.azs)
+
   vpc_id = aws_vpc.this.id
 
-  tags = { Name = "${local.name}-private-rt" }
+  tags = { Name = "${local.name}-private-rt-${local.azs[count.index]}" }
 }
 
 resource "aws_route" "private_nat" {
-  count = var.enable_nat_gateway ? 1 : 0
+  count = local.nat_count > 0 ? length(local.azs) : 0
 
-  route_table_id         = aws_route_table.private.id
+  route_table_id         = aws_route_table.private[count.index].id
   destination_cidr_block = "0.0.0.0/0"
-  nat_gateway_id         = aws_nat_gateway.this[0].id
+  nat_gateway_id         = aws_nat_gateway.this[count.index % local.nat_count].id
 }
 
 resource "aws_route_table_association" "private" {
   count = length(aws_subnet.private)
 
   subnet_id      = aws_subnet.private[count.index].id
-  route_table_id = aws_route_table.private.id
+  route_table_id = aws_route_table.private[count.index].id
+}
+
+moved {
+  from = aws_route_table.private
+  to   = aws_route_table.private[0]
 }

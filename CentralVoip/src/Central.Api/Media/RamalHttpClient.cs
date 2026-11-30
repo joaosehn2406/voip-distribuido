@@ -1,3 +1,4 @@
+using System.Net;
 namespace Central.Api.Media;
 
 /// <summary>
@@ -14,36 +15,59 @@ public sealed class RamalHttpClient(IHttpClientFactory httpFactory, ILogger<Rama
     public async Task<string> OpenSessionAsync(string callId, string caller, string callee, CancellationToken ct)
     {
         var http = httpFactory.CreateClient(HttpClientName);
-        HttpResponseMessage response;
-        try
+        // Réplica do Ramal ainda subindo (escala pela demanda) ou saindo: o balanceador responde 502/504 ou a
+        // conexão é recusada. POST /sessions é idempotente pelo callId, então repetir é seguro; a recusa de
+        // negócio (403/404/409) e a indisponibilidade simulada (503) não são repetidas.
+        for (var attempt = 1; ; attempt++)
         {
-            response = await http.PostAsJsonAsync("sessions", new RamalOpenRequest(callId, caller, callee), ct);
-        }
-        catch (HttpRequestException ex)
-        {
-            throw new MediaUnavailableException($"Serviço de ramal indisponível: {ex.Message}");
-        }
-        catch (TaskCanceledException) when (!ct.IsCancellationRequested)
-        {
-            throw new MediaUnavailableException("Serviço de ramal não respondeu a tempo.");
-        }
-
-        using (response)
-        {
-            if (response.IsSuccessStatusCode)
+            HttpResponseMessage response;
+            try
             {
-                var body = await response.Content.ReadFromJsonAsync<RamalSessionResponse>(ct);
-                var session = body?.SessionId ?? $"ramal-{callId}";
-                log.LogInformation("Ramal autorizou {Caller}->{Callee} (chamada {CallId}, sessão {Session})",
-                    caller, callee, callId, session);
-                return session;
+                response = await http.PostAsJsonAsync("sessions", new RamalOpenRequest(callId, caller, callee), ct);
+            }
+            catch (HttpRequestException ex) when (attempt < MaxAttempts)
+            {
+                log.LogDebug("Ramal sem resposta para {CallId} ({Error}); tentativa {Attempt}", callId, ex.Message, attempt);
+                await Task.Delay(RetryDelay * attempt, ct);
+                continue;
+            }
+            catch (HttpRequestException ex)
+            {
+                throw new MediaUnavailableException($"Serviço de ramal indisponível: {ex.Message}");
+            }
+            catch (TaskCanceledException) when (!ct.IsCancellationRequested)
+            {
+                throw new MediaUnavailableException("Serviço de ramal não respondeu a tempo.");
             }
 
-            var detail = await response.Content.ReadAsStringAsync(ct);
-            throw new MediaUnavailableException(
-                $"Ramal recusou a chamada {callId} ({(int)response.StatusCode}): {detail}");
+            using (response)
+            {
+                if (response.IsSuccessStatusCode)
+                {
+                    var body = await response.Content.ReadFromJsonAsync<RamalSessionResponse>(ct);
+                    var session = body?.SessionId ?? $"ramal-{callId}";
+                    log.LogInformation("Ramal autorizou {Caller}->{Callee} (chamada {CallId}, sessão {Session})",
+                        caller, callee, callId, session);
+                    return session;
+                }
+
+                if ((response.StatusCode is HttpStatusCode.BadGateway or HttpStatusCode.GatewayTimeout) && attempt < MaxAttempts && !ct.IsCancellationRequested)
+                {
+                    log.LogDebug("Balanceador respondeu {Status} para {CallId}; tentativa {Attempt}",
+                        (int)response.StatusCode, callId, attempt);
+                    await Task.Delay(RetryDelay * attempt, ct);
+                    continue;
+                }
+
+                var detail = await response.Content.ReadAsStringAsync(ct);
+                throw new MediaUnavailableException(
+                    $"Ramal recusou a chamada {callId} ({(int)response.StatusCode}): {detail}");
+            }
         }
     }
+
+    private const int MaxAttempts = 5;
+    private static readonly TimeSpan RetryDelay = TimeSpan.FromMilliseconds(100);
 
     public async Task ReleaseSessionAsync(string callId, CancellationToken ct)
     {

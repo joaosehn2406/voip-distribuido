@@ -47,6 +47,12 @@ public sealed partial class ControlApi(
                         return (410, new { error = "deadline_exceeded", node = nodeId });
                     }
                     var a = sessions.Allocate(callId);
+                    if (a is { Released: true })
+                    {
+                        log?.Invoke($"pedido de sessão {callId} recusado: a chamada já foi liberada/cancelada neste nó " +
+                                    "(DELETE chegou antes; nada foi alocado)");
+                        return (410, new { error = "session_released", node = nodeId });
+                    }
                     return a is null
                         ? (503, new { error = "no_free_ports", node = nodeId })
                         : (a.Created ? 201 : 200, new { callId, node = nodeId, host, portA = a.PortA, portB = a.PortB });

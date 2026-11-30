@@ -55,12 +55,38 @@ resource "aws_security_group" "media" {
   tags = { Name = "${local.name}-media" }
 }
 
-resource "aws_vpc_security_group_egress_rule" "media_all" {
+# Saída mínima dos nós: HTTPS (heartbeat no DynamoDB, logs), RTP/RTCP só para a rede dos ramais
+# e, no ambiente local, o MiniStack
+resource "aws_vpc_security_group_egress_rule" "media_https" {
   count = local.media_enabled ? 1 : 0
 
   security_group_id = aws_security_group.media[0].id
-  description       = "Saida liberada (RTP para os ramais, DynamoDB, logs)"
-  ip_protocol       = "-1"
+  description       = "HTTPS para as APIs da AWS (heartbeat, logs)"
+  ip_protocol       = "tcp"
+  from_port         = 443
+  to_port           = 443
+  cidr_ipv4         = "0.0.0.0/0"
+}
+
+resource "aws_vpc_security_group_egress_rule" "media_rtp" {
+  for_each = local.media_enabled ? toset(local.media_client_cidrs) : toset([])
+
+  security_group_id = aws_security_group.media[0].id
+  description       = "RTP/RTCP para os ramais em ${each.value}"
+  ip_protocol       = "udp"
+  from_port         = 1024
+  to_port           = 65535
+  cidr_ipv4         = each.value
+}
+
+resource "aws_vpc_security_group_egress_rule" "media_ministack" {
+  count = local.media_enabled && var.use_ministack ? 1 : 0
+
+  security_group_id = aws_security_group.media[0].id
+  description       = "MiniStack (so no ambiente local)"
+  ip_protocol       = "tcp"
+  from_port         = 4566
+  to_port           = 4566
   cidr_ipv4         = "0.0.0.0/0"
 }
 
@@ -93,14 +119,23 @@ resource "aws_vpc_security_group_ingress_rule" "media_control" {
 }
 
 ########################################
-# Permissão do nó: só escreve o próprio heartbeat
+# Permissão do nó: só escreve o próprio heartbeat (item com node_id = nome do nó)
 ########################################
 
 data "aws_iam_policy_document" "media_node" {
+  for_each = local.media_nodes
+
   statement {
-    sid       = "Heartbeat"
+    sid       = "OwnHeartbeat"
     actions   = ["dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:DeleteItem"]
     resources = [aws_dynamodb_table.media_nodes.arn]
+
+    # A chave de partição de toda escrita precisa ser o próprio nó: o media-1 não sobrescreve o media-2
+    condition {
+      test     = "ForAllValues:StringEquals"
+      variable = "dynamodb:LeadingKeys"
+      values   = [each.key]
+    }
   }
 }
 
@@ -116,8 +151,9 @@ module "media" {
   name_prefix = local.name
   aws_region  = var.aws_region
 
-  cluster_arn        = aws_ecs_cluster.this.arn
-  subnet_ids         = aws_subnet.private[*].id
+  cluster_arn = aws_ecs_cluster.this.arn
+  # Um nó por AZ (media-1 na primeira, media-2 na segunda): uma AZ fora deixa o outro nó atendendo
+  subnet_ids         = [aws_subnet.private[index(keys(local.media_nodes), each.key) % length(aws_subnet.private)].id]
   security_group_id  = aws_security_group.media[0].id
   execution_role_arn = aws_iam_role.execution.arn
 
@@ -162,7 +198,7 @@ module "media" {
   }
 
   attach_task_policy    = true
-  task_role_policy_json = data.aws_iam_policy_document.media_node.json
+  task_role_policy_json = data.aws_iam_policy_document.media_node[each.key].json
 
   enable_service_discovery       = true
   service_discovery_namespace_id = aws_service_discovery_private_dns_namespace.this.id

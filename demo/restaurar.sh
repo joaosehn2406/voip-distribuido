@@ -4,11 +4,12 @@
 source "$(dirname "$0")/lib.sh"
 docker start ministack >/dev/null 2>&1
 # F6 interrompido: o MiniStack pode ter ficado fora da rede sip-local
-if ! docker inspect -f '{{json .NetworkSettings.Networks}}' ministack | tem sip-local; then
+if [ -z "$(ministack_ip)" ]; then
   IP=$(cat /tmp/voip-demo-ministack-ip 2>/dev/null)
-  docker network connect ${IP:+--ip "$IP"} sip-local ministack && info "MiniStack de volta na rede sip-local ${IP:-}"
+  reconectar_ministack "$IP" || { falha "MiniStack nao voltou a rede sip-local"; fim; }
+  info "MiniStack de volta na rede sip-local $(ministack_ip)"
 fi
-espera "MiniStack respondendo" 60 curl -sf "$MINISTACK_URL/_ministack/health"
+espera "MiniStack respondendo" 60 curl -sf "$MINISTACK_URL/_ministack/health" || fim
 for c in $(docker ps --filter status=paused --format '{{.Names}}' | grep ministack-ecs); do docker unpause "$c" >/dev/null && info "despausado: $c"; done
 preparar
 titulo "Desligando os botões de falha"

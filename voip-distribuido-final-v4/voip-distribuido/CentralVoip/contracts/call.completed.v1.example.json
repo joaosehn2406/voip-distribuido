@@ -1,0 +1,17 @@
+{
+  "messageId": "3f2b8c1e-9d4a-4c7e-8a55-1b2c3d4e5f60",
+  "correlationId": "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d",
+  "type": "call.completed",
+  "version": 1,
+  "occurredAt": "2026-11-20T14:05:30.000000Z",
+  "payload": {
+    "callId": "call-20261120-001",
+    "caller": "1001",
+    "callee": "1002",
+    "startedAt": "2026-11-20T14:00:00.000000Z",
+    "answeredAt": "2026-11-20T14:00:05.000000Z",
+    "endedAt": "2026-11-20T14:05:30.000000Z",
+    "durationSeconds": 325,
+    "status": "answered"
+  }
+}

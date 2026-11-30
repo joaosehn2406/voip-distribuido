@@ -11,7 +11,8 @@ RSpec.describe CallCompletedProcessor do
     reordered["occurredAt"] = "2026-11-20T11:35:00-03:00"
     expect(described_class.call(reordered)).to eq(:duplicate)
     expect(DynamoTestTable.count).to eq(1)
-    expect(DynamoTestTable.messages(call_id).keys).to eq([message["messageId"]])
+    expect(DynamoTestTable.messages(call_id)).to eq([message["messageId"]])
+    expect(DynamoTestTable.inbox_items.size).to eq(1)
     stored = CallRepository.new.find(call_id)
     expect([stored.caller, stored.callee, stored.status, stored.duration_seconds]).to eq(%w[1001 1002 answered] + [285])
     expect(stored.answered_at).to eq(Time.utc(2026, 11, 20, 14, 30, 15))
@@ -58,28 +59,56 @@ RSpec.describe CallCompletedProcessor do
     expect(DynamoTestTable.count).to eq(0)
   end
 
-  it "completes on redelivery when the process fails between the two upsert steps" do
+  it "is atomic (R1): a failed write leaves neither the effect nor the message ID, and redelivery completes" do
     client = CallRepository.build_client
-    writes = 0
-    allow(client).to receive(:update_item).and_wrap_original do |original, **args|
-      writes += 1
-      raise Aws::DynamoDB::Errors::InternalServerError.new(nil, "simulated failure") if writes == 2
+    calls = 0
+    allow(client).to receive(:transact_write_items).and_wrap_original do |original, **args|
+      calls += 1
+      raise Aws::DynamoDB::Errors::InternalServerError.new(nil, "simulated failure") if calls == 1
       original.call(**args)
     end
     repository = CallRepository.new(client: client)
     expect { described_class.call(message, repository: repository) }.to raise_error(Aws::DynamoDB::Errors::InternalServerError)
-    expect(DynamoTestTable.count).to eq(1)
-    expect(DynamoTestTable.messages(call_id)).to be_empty
+    expect(DynamoTestTable.count).to eq(0)
+    expect(DynamoTestTable.inbox_items).to be_empty
 
     expect(described_class.call(message, repository: repository)).to eq(:processed)
     expect(DynamoTestTable.count).to eq(1)
     expect(DynamoTestTable.messages(call_id).size).to eq(1)
+    expect(DynamoTestTable.inbox_items.size).to eq(1)
+  end
+
+  it "detects a message ID reused for another call (the inbox is global, not per call)" do
+    described_class.call(message)
+    other = message.deep_dup
+    other["payload"]["callId"] = "call-outra"
+    expect { described_class.call(other) }.to raise_error(described_class::Conflict)
+    expect(CallRepository.new.find("call-outra")).to be_nil
+    expect(DynamoTestTable.count).to eq(1)
+  end
+
+  it "does not touch the stored item (not even updated_at) on a duplicate" do
+    described_class.call(message)
+    before = DynamoTestTable.client.get_item(table_name: DynamoTestTable.name, key: { "call_id" => call_id }, consistent_read: true).item
+    sleep 0.01
+    expect(described_class.call(message)).to eq(:duplicate)
+    after = DynamoTestTable.client.get_item(table_name: DynamoTestTable.name, key: { "call_id" => call_id }, consistent_read: true).item
+    expect(after).to eq(before)
+  end
+
+  it "rejects a callId longer than the query API accepts (1024 bytes)" do
+    message["payload"]["callId"] = "c" * 1025
+    expect { described_class.call(message) }.to raise_error(described_class::InvalidMessage, /callId/)
+    message["payload"]["callId"] = "c" * 1024
+    expect(described_class.call(message)).to eq(:processed)
+    expect(CallRepository.new.find("c" * 1024)).not_to be_nil
   end
 
   it "leaves the item untouched when DynamoDB is unreachable" do
     unreachable = CallRepository.new(client: CallRepository.build_client(endpoint: "http://127.0.0.1:1", retry_limit: 0))
     expect { described_class.call(message, repository: unreachable) }.to raise_error(Seahorse::Client::NetworkingError)
     expect(DynamoTestTable.count).to eq(0)
+    expect(DynamoTestTable.inbox_items).to be_empty
   end
 end
 
@@ -103,5 +132,6 @@ RSpec.describe "concurrent call processing" do
     expect(results.count(:duplicate)).to eq(1)
     expect(DynamoTestTable.count).to eq(1)
     expect(DynamoTestTable.messages(base["payload"]["callId"]).size).to eq(3)
+    expect(DynamoTestTable.inbox_items.size).to eq(3)
   end
 end

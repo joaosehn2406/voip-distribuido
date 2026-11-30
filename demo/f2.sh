@@ -48,6 +48,6 @@ confere "$(logs_since auditoria-consumer "$T" | grep -c "SQS message processed: 
 espera "fila vazia" 30 fila_vazia
 mostra_filas
 
-passo "Restaurando (1 réplica, sem atraso)"
+passo "Restaurando (2 réplicas, o padrão; sem atraso)"
 tf_demo '{}' auditoria-consumer
 fim

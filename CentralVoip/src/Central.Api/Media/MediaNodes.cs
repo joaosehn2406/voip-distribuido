@@ -60,12 +60,15 @@ public static class MediaNodeSelector
     /// <summary>
     /// Candidatos em ordem de preferência: só nós com heartbeat recente e espaço para uma chamada, do que tem
     /// MAIS portas livres para o que tem menos (empate: nome do nó, para a escolha ser determinística).
+    /// Heartbeat "do futuro" além da mesma tolerância também é descartado: relógio errado no nó não pode
+    /// deixá-lo eternamente vivo.
     /// </summary>
     public static IReadOnlyList<MediaNode> Rank(IEnumerable<MediaNode> nodes, DateTimeOffset now, TimeSpan stale)
     {
         var oldest = now.ToUnixTimeSeconds() - (long)stale.TotalSeconds;
+        var newest = now.ToUnixTimeSeconds() + (long)stale.TotalSeconds;
         return nodes
-            .Where(n => n.LastHeartbeat >= oldest && n.FreePorts >= PortsPerCall)
+            .Where(n => n.LastHeartbeat >= oldest && n.LastHeartbeat <= newest && n.FreePorts >= PortsPerCall)
             .OrderByDescending(n => n.FreePorts)
             .ThenBy(n => n.NodeId, StringComparer.Ordinal)
             .ToList();

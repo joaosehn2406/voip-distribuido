@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Funções comuns dos cenários de falha (F1-F8). Não rode direto: os scripts demo/f*.sh carregam este arquivo.
 #
-# Precisa de: docker, terraform, aws (CLI v2) e o ambiente do infra-terraform no ar.
+# Precisa de: docker, aws (CLI v2) e o ambiente no ar (docker compose up -d na pasta voip-distribuido/).
+# terraform na máquina é opcional: sem ele, os botões de falha rodam pelo serviço "terraform" do compose.
 # Linux e WSL: funciona direto. Windows sem WSL: Git Bash (o MSYS_NO_PATHCONV abaixo evita a conversão de caminhos).
 #
 # DEMO_PAUSA=1  -> para em cada passo e espera Enter (bom para apresentar ao vivo)
@@ -15,7 +16,9 @@ TF_DIR="$ROOT/infra-terraform"
 MINISTACK_URL=${MINISTACK_URL:-http://localhost:4566}
 export AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test AWS_DEFAULT_REGION=us-east-1 AWS_PAGER=""
 PREFIX=voip-local                 # projeto-ambiente do tfvars
-QUEUE=chamadas-encerradas
+QUEUE=chamadas-encerradas         # fila da Auditoria (assinante do tópico)
+QUEUE_RAMAL=ramal-chamadas-encerradas   # fila do Ramal (assinante do tópico)
+TOPIC_ARN=arn:aws:sns:us-east-1:000000000000:chamadas-encerradas
 TOOLS=voip-demo-tools
 FALHAS=0
 
@@ -42,7 +45,9 @@ fim() {
 
 # ---------- containers ----------
 
-awsl()        { aws --endpoint-url "$MINISTACK_URL" "$@"; }
+# A AWS CLI para Windows escreve CRLF; Bash preserva o CR em $(...) e em read.
+# Normalize a saida para comparacoes de revisao, contagens e IDs nos roteiros.
+awsl()        { aws --endpoint-url "$MINISTACK_URL" "$@" | tr -d '\r'; }
 containers()  { docker ps --format '{{.Names}}' | grep -E "^ministack-ecs-[0-9a-f]+-$1\$" || true; }
 container()   { containers "$1" | head -1; }
 ip_of()       { docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$(container "$1")"; }
@@ -50,13 +55,39 @@ rds()         { docker ps --format '{{.Names}}' | grep -E '^ministack-rds-.*post
 sql_central() { docker exec "$(rds)" psql -U voip_admin -d central -P pager=off -c "$1"; }
 sql_value()   { docker exec "$(rds)" psql -U voip_admin -d central -Atc "$1"; }
 
+# O Docker pode entregar o IP do MiniStack a outra task enquanto o F6 o deixa fora da rede.
+# No Docker Desktop, a porta publicada no Windows tambem depende do IP original.
+ministack_ip() { docker inspect -f '{{(index .NetworkSettings.Networks "sip-local").IPAddress}}' ministack 2>/dev/null; }
+reconectar_ministack() {
+  local ip=${1:-} ocupante
+  [ -n "$(ministack_ip)" ] && return 0
+  if [ -z "$ip" ]; then docker network connect sip-local ministack; return $?; fi
+  if docker network connect --ip "$ip" sip-local ministack; then return 0; fi
+
+  ocupante=$(docker network inspect sip-local --format '{{range .Containers}}{{.Name}} {{.IPv4Address}}{{println}}{{end}}' \
+    | awk -v ip="$ip" '{split($2,addr,"/"); if (addr[1] == ip) {print $1; exit}}')
+  [ -n "$ocupante" ] || { echo "Nao foi possivel recuperar o IP $ip do MiniStack." >&2; return 1; }
+  info "IP $ip ocupado por $ocupante; movendo-o para liberar o MiniStack"
+  docker network disconnect sip-local "$ocupante" || return 1
+  if docker network connect --ip "$ip" sip-local ministack; then
+    docker network connect sip-local "$ocupante" || {
+      echo "MiniStack reconectado, mas $ocupante precisa ser reconectado a sip-local." >&2
+      return 1
+    }
+    return 0
+  fi
+  docker network connect sip-local "$ocupante" || true
+  echo "Nao foi possivel reconectar o MiniStack em $ip." >&2
+  return 1
+}
+
 # Logs de todas as réplicas de um serviço desde um instante (RFC 3339), com o nome curto do container
 logs_since() {
   local svc=$1 since=$2 c
   for c in $(containers "$svc"); do
     docker logs --since "$since" "$c" 2>&1 \
       | grep -vE 'Start processing HTTP|Sending HTTP request|Received HTTP response|End processing HTTP' \
-      | sed "s/^/[${c#ministack-ecs-}] /"
+      | sed "s/^/[${c#ministack-ecs-}] /" || true   # réplica sem linhas novas não é erro (pipefail)
   done
 }
 agora() { date -u +%Y-%m-%dT%H:%M:%SZ; }
@@ -98,34 +129,57 @@ queue_count() {  # visíveis + em processamento
 }
 fila_vazia() { [ "$(queue_count "${1:-$QUEUE}")" = 0 ]; }
 mostra_filas() {
-  for q in "$QUEUE" "$QUEUE-dlq"; do
+  for q in "$QUEUE" "$QUEUE-dlq" "$QUEUE_RAMAL" "$QUEUE_RAMAL-dlq"; do
     info "$q: $(awsl sqs get-queue-attributes --queue-url "$(queue_url "$q")" \
       --attribute-names ApproximateNumberOfMessages ApproximateNumberOfMessagesNotVisible \
       --query 'join(``, [`visíveis=`, Attributes.ApproximateNumberOfMessages, `, em processamento=`, Attributes.ApproximateNumberOfMessagesNotVisible])' --output text)"
   done
 }
 publica() { awsl sqs send-message --queue-url "$(queue_url "$QUEUE")" --message-body "$1" --query MessageId --output text; }
+# Publica no tópico: o SNS entrega uma cópia na fila da Auditoria e outra na do Ramal
+publica_topico() { awsl sns publish --topic-arn "$TOPIC_ARN" --message "$1" --query MessageId --output text; }
 chamada_auditoria() {  # item da tabela chamadas (call_id, status, nº de messageIds)
-  awsl dynamodb get-item --table-name chamadas --key "{\"call_id\":{\"S\":\"$1\"}}" \
-    --query 'Item.[call_id.S, caller.S, callee.S, status.S, duration_seconds.N, length(keys(messages.M))]' --output text
+  awsl dynamodb get-item --table-name chamadas --consistent-read --key "{\"call_id\":{\"S\":\"$1\"}}" \
+    --query 'Item.[call_id.S, caller.S, callee.S, status.S, duration_seconds.N, length(message_ids.SS)]' --output text
 }
 mensagens_da_chamada() {
-  awsl dynamodb get-item --table-name chamadas --key "{\"call_id\":{\"S\":\"$1\"}}" \
-    --query 'length(keys(Item.messages.M))' --output text 2>/dev/null
+  awsl dynamodb get-item --table-name chamadas --consistent-read --key "{\"call_id\":{\"S\":\"$1\"}}" \
+    --query 'length(Item.message_ids.SS)' --output text 2>/dev/null
+}
+na_inbox() {  # o messageId está no inbox da Auditoria (gravado na mesma transação do item)?
+  [ "$(awsl dynamodb get-item --table-name auditoria-mensagens --consistent-read \
+        --key "{\"message_id\":{\"S\":\"$1\"}}" --query 'Item.call_id.S' --output text 2>/dev/null)" = "$2" ]
+}
+no_ramal() {  # o Ramal processou o evento desta chamada? (inbox do Ramal; padrão: 1 vez)
+  [ "$(tool ramal-events | json 'sum(1 for e in d if e["callId"] == "'"$1"'")')" = "${2:-1}" ]
 }
 na_auditoria() { [ "$(mensagens_da_chamada "$1")" = "${2:-1}" ]; }
 
 # ---------- Terraform: liga/desliga os botões de falha (variável demo) ----------
+
+# terraform da máquina, se houver; senão o serviço "terraform" do docker compose (mesmo estado, mesmo MiniStack)
+tf() {
+  if command -v terraform >/dev/null; then (cd "$TF_DIR" && terraform "$@")
+  else
+    # Git Bash desativa a conversao automatica de caminhos para preservar caminhos
+    # internos dos containers (/tools.py, /infra, etc.). O -f e um caminho do host.
+    local compose_file="$ROOT/docker-compose.yml"
+    if [ -n "${MSYSTEM:-}" ] && command -v cygpath >/dev/null; then
+      compose_file=$(cygpath -w "$compose_file")
+    fi
+    docker compose -f "$compose_file" run --rm --no-deps -T terraform "$@"
+  fi
+}
 
 # tf_demo '{ramal_failure_rate=1}' [serviço que precisa terminar de trocar] ...
 # Mantém o lan_ip atual (modo softphone), se houver.
 tf_demo() {
   local demo=$1; shift
   local lan extra=()
-  lan=$(cd "$TF_DIR" && terraform output -json lan_ip 2>/dev/null | tr -d '"')
+  lan=$(tf output -json lan_ip 2>/dev/null | tr -d '"\r')
   if [ -n "$lan" ] && [ "$lan" != null ]; then extra=(-var "lan_ip=$lan"); fi
   info "terraform apply -var 'demo=$demo' ${extra[*]:-}"
-  if ! (cd "$TF_DIR" && terraform apply -auto-approve -input=false -no-color -var "demo=$demo" "${extra[@]}" >/tmp/voip-demo-apply.log 2>&1); then
+  if ! tf apply -auto-approve -input=false -no-color -var "demo=$demo" "${extra[@]}" >/tmp/voip-demo-apply.log 2>&1; then
     falha "terraform apply falhou (veja /tmp/voip-demo-apply.log)"; tail -5 /tmp/voip-demo-apply.log; return 1
   fi
   local svc
@@ -168,11 +222,11 @@ estado_central() {
 }
 
 preparar() {
-  command -v docker >/dev/null && command -v terraform >/dev/null && command -v aws >/dev/null \
-    || { echo "Precisa de docker, terraform e aws no PATH." >&2; exit 2; }
+  command -v docker >/dev/null && command -v aws >/dev/null \
+    || { echo "Precisa de docker e aws no PATH (terraform é opcional)." >&2; exit 2; }
   curl -sf "$MINISTACK_URL/_ministack/health" >/dev/null 2>&1 || docker inspect ministack >/dev/null 2>&1 \
-    || { echo "MiniStack fora do ar: cd infra-terraform && docker compose up -d && terraform apply" >&2; exit 2; }
-  [ -n "$(container central)" ] || { echo "Serviço central não está rodando (terraform apply?)" >&2; exit 2; }
+    || { echo "MiniStack fora do ar: docker compose up -d (na pasta voip-distribuido/)" >&2; exit 2; }
+  [ -n "$(container central)" ] || { echo "Serviço central não está rodando (docker compose up -d / terraform apply?)" >&2; exit 2; }
   tools_up
 }
 

@@ -26,9 +26,14 @@ output "ecs_services" {
   }
 }
 
+output "events_topic_arn" {
+  description = "Tópico SNS do call.completed (a Central publica aqui; cada assinante recebe na sua fila)."
+  value       = aws_sns_topic.events.arn
+}
+
 output "events_queue_url" {
-  description = "URL da fila chamadas-encerradas (como o Terraform enxerga)."
-  value       = aws_sqs_queue.events.url
+  description = "Fila de cada assinante do tópico (como o Terraform enxerga)."
+  value       = { for name, queue in aws_sqs_queue.events : name => queue.url }
 }
 
 output "events_queue_url_for_containers" {
@@ -49,7 +54,7 @@ output "service_urls" {
 }
 
 output "events_dlq_url" {
-  value = aws_sqs_queue.events_dlq.url
+  value = { for name, queue in aws_sqs_queue.events_dlq : name => queue.url }
 }
 
 output "db_endpoint" {

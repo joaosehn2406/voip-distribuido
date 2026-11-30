@@ -82,7 +82,7 @@ locals {
   # Serviços que precisam de policy na task role: usam a fila, o DynamoDB e/ou alocam áudio nos nós de mídia
   task_policy_services = {
     for name, svc in var.services : name => svc
-    if svc.sqs_role != "none" || svc.dynamodb_role != "none" || contains(local.media_allocators, name)
+    if svc.sqs_role != "none" || svc.dynamodb_role != "none" || contains(local.media_allocators, name) || contains(local.ramal_scalers, name)
   }
 }
 
@@ -95,7 +95,18 @@ data "aws_iam_policy_document" "task" {
     content {
       sid       = "EventsQueue"
       actions   = local.sqs_actions[each.value.sqs_role]
-      resources = [aws_sqs_queue.events.arn]
+      resources = [aws_sqs_queue.events[each.value.events_queue].arn]
+    }
+  }
+
+  # Produtor: publica o call.completed uma vez no tópico (o SNS entrega uma cópia para cada fila assinante)
+  dynamic "statement" {
+    for_each = each.value.sqs_role == "producer" ? [1] : []
+
+    content {
+      sid       = "EventsTopic"
+      actions   = ["sns:Publish"]
+      resources = [aws_sns_topic.events.arn]
     }
   }
 
@@ -109,6 +120,17 @@ data "aws_iam_policy_document" "task" {
       resources = distinct([
         for field in values(each.value.dynamodb_env) : local.dynamodb_tables[field].arn if field != "endpoint"
       ])
+    }
+  }
+
+  # Central: escala o serviço de Ramal pela demanda (só esse serviço, só ler e mudar o desiredCount)
+  dynamic "statement" {
+    for_each = contains(local.ramal_scalers, each.key) ? [1] : []
+
+    content {
+      sid       = "ScaleRamal"
+      actions   = ["ecs:DescribeServices", "ecs:UpdateService"]
+      resources = ["arn:aws:ecs:${var.aws_region}:*:service/${aws_ecs_cluster.this.name}/${var.ramal_scaling.service}"]
     }
   }
 

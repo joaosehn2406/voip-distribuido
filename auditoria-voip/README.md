@@ -66,22 +66,22 @@ curl http://localhost:3000/api/v1/calls/call-20261120-001
 docker compose run --rm aws-setup bundle exec ruby scripts/local_dynamodb.rb show call-20261120-001
 ```
 
-Cada publicação tem um identificador SQS diferente, mas contém o mesmo `messageId` do contrato: o consumidor registra `result=processed` na primeira e `result=duplicate` na segunda, e a tabela fica com uma chamada e um `messageId`. Para publicar outro arquivo, acrescente seu caminho no container após `publish`.
+Cada publicação tem um identificador SQS diferente, mas contém o mesmo `messageId` do contrato: o consumidor registra `result=processed` na primeira e `result=duplicate` na segunda, e a tabela fica com uma chamada e um `messageId` (no item e no inbox). Para publicar outro arquivo, acrescente seu caminho no container após `publish`.
 
 O consumidor usa `AWS_REGION`, `SQS_QUEUE_URL` e, opcionalmente, `SQS_ENDPOINT`; sem endpoint, o SDK usa a cadeia padrão de credenciais AWS. No Compose usam-se exclusivamente credenciais fictícias e MiniStack. Os scripts locais exigem `SQS_ENDPOINT` e `DYNAMODB_ENDPOINT` HTTP explícitos em `localhost`, `127.0.0.1`, `::1` ou `ministack`, ignoram credenciais do ambiente e usam `test/test`. Não use o nome `ministack` para um servidor remoto. `SQS_VISIBILITY_TIMEOUT` define a visibilidade em segundos (padrão 120) e `SQS_MAX_RECEIVE_COUNT` o limite de recebimentos antes da DLQ (padrão 5). Execute novamente o setup após alterar a configuração. Ajuste a visibilidade para superar o processamento normal. Mensagens inválidas e conflitos não são excluídos. O consumidor espera até 20 segundos por mensagens, termina o processamento corrente ao receber SIGTERM/SIGINT e somente remove a mensagem depois que o upsert terminou. Erros de recebimento são repetidos com backoff exponencial e jitter, limitado a 30 segundos; uma recepção bem-sucedida reinicia o intervalo.
 
 A documentação do [MiniStack SQS](https://ministack.org/docs/services/sqs) lista suporte a visibilidade e DLQ, e o [código do serviço](https://github.com/ministackorg/ministack/blob/main/ministack/services/sqs.py) implementa long polling e redrive. Para verificar esses recursos na imagem configurada, execute `docker compose run --rm aws-setup bundle exec ruby scripts/check_local_sqs.rb`. O teste cria filas temporárias locais e as remove ao terminar.
 
-## Upsert idempotente no DynamoDB
+## Upsert idempotente no DynamoDB (R1: efeito e messageId na mesma transação)
 
-Um item por `call_id` na tabela `chamadas`, com os dados da chamada, a impressão digital do conteúdo (`call_fingerprint`), `created_at`/`updated_at` e o mapa `messages` (`messageId` → impressão digital do envelope). A gravação tem dois passos, cada um atômico e condicional (`CallRepository#upsert`):
+Duas tabelas: `chamadas` (um item por `call_id`, com os dados da chamada, a impressão digital do conteúdo `call_fingerprint`, `created_at`/`updated_at` e o conjunto `message_ids`) e o inbox `auditoria-mensagens` (um item por `messageId` processado, com a impressão digital do envelope). A gravação é **uma** `TransactWriteItems` (`CallRepository#upsert`), tudo ou nada:
 
-1. `UpdateItem` grava os dados da chamada **se** o `call_id` é novo **ou** já tem a mesma impressão digital. Outro conteúdo com o mesmo `call_id` → `Conflict`.
-2. `UpdateItem` registra o `messageId` no mapa **se** ele é novo **ou** já tem o mesmo envelope. O mesmo `messageId` com outro envelope → `Conflict`. Se já existia, o resultado é `:duplicate`; senão, `:processed`.
+1. `Put` no inbox **se** o `messageId` é novo;
+2. `Update` na chamada **se** o `call_id` é novo **ou** já tem a mesma impressão digital, acrescentando o `messageId` a `message_ids`.
 
-Se o processo cair entre os passos, a reentrega refaz o passo 1 (mesmo conteúdo, sem efeito) e completa o 2. Duas réplicas processando a mesma chamada ao mesmo tempo também convergem para um item só: o DynamoDB serializa as escritas condicionais de cada item.
+Nunca existe o efeito sem o registro do `messageId`, nem o contrário: se o processo cair, a transação inteira não aconteceu e a reentrega a refaz. Se a transação for cancelada pela condição 1, a mensagem já foi processada: mesmo envelope → `:duplicate` (nada é reescrito, nem `updated_at`); envelope diferente → `Conflict`. Condição 2 → outro conteúdo para o mesmo `call_id` → `Conflict`. Conflitos vão para a DLQ. O inbox é global: o mesmo `messageId` usado em **outra** chamada também é detectado. Duas réplicas na mesma mensagem: uma grava, a outra recebe `:duplicate` (com `TransactionConflict` a transação é repetida, até 5 vezes).
 
-Diferença em relação à versão com PostgreSQL: um `messageId` reaproveitado para **outro** `callId` não é mais detectado (antes havia um índice único global de mensagens). O contrato não prevê esse caso; a Central gera um `messageId` novo por evento.
+`callId` aceito tem até 1024 bytes, o mesmo limite de `GET /api/v1/calls/{call_id}`. Uma mensagem que chega embrulhada numa notificação SNS (assinatura sem *raw delivery*) é desembrulhada antes da validação.
 
 Os horários são gravados como texto ISO 8601 em UTC com 6 casas decimais (`2026-11-20T14:30:00.000000Z`): a ordem do texto é a ordem do tempo, e os filtros de intervalo rodam no próprio DynamoDB.
 

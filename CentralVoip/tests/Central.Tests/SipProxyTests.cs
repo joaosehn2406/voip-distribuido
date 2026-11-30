@@ -29,10 +29,10 @@ public class SipProxyTests : IDisposable
         public Task<AudioEndpoint?> GetAudioAsync(string id, CancellationToken ct) => Task.FromResult(Audio);
     }
 
-    private sealed class Ua(string user) : IDisposable
+    private sealed class Ua(string user, IPAddress? ip = null) : IDisposable
     {
         public readonly string User = user;
-        public readonly UdpClient Udp = new(new IPEndPoint(IPAddress.Loopback, 0));
+        public readonly UdpClient Udp = new(new IPEndPoint(ip ?? IPAddress.Loopback, 0));
         public IPEndPoint Ep => (IPEndPoint)Udp.Client.LocalEndPoint!;
         public void Dispose() => Udp.Dispose();
 
@@ -227,5 +227,51 @@ public class SipProxyTests : IDisposable
         Assert.Equal("z9hG4bKy", SipMessage.BranchOf(m.TopVia));
         Assert.Equal("1001", SipMessage.UserOf(m.Get("From")));
     }
-}
 
+    private static string Bye(Ua from, string branch) =>
+        $"BYE sip:x@test SIP/2.0\r\nVia: SIP/2.0/UDP {from.Ep};branch={branch}\r\nFrom: <sip:1001@test>;tag=ft\r\nTo: <sip:2001@test>;tag=bt\r\nCall-ID: call-abc\r\nCSeq: 2 BYE\r\nMax-Forwards: 70\r\nContent-Length: 0\r\n\r\n";
+
+    [Fact]
+    public async Task Bye_from_a_third_party_is_refused_and_does_not_end_the_call()
+    {
+        var invite = await EstablishRingingAsync();
+        var ok = SipMessage.CreateResponse(invite, 200, "OK", "bt");
+        ok.Headers.Add(new("Contact", $"<sip:2001@{_bob.Ep}>"));
+        await _bob.SendAsync(ok, _proxyEp);
+        Assert.Equal(200, (await _alice.RecvAsync()).StatusCode);
+
+        // Alguém que conhece o Call-ID, mas não é nenhum dos dois lados
+        using var mallory = new Ua("6666");
+        await mallory.SendAsync(Bye(mallory, "z9hG4bKevil"), _proxyEp);
+        Assert.Equal(403, (await mallory.RecvAsync()).StatusCode);
+        Assert.False(_calls.Has("hangup"));
+
+        // O BYE de verdade (do chamador) continua funcionando
+        await _alice.SendAsync(Bye(_alice, "z9hG4bKbye9"), _proxyEp);
+        Assert.Equal("BYE", (await _bob.RecvAsync()).Method);
+        Assert.True(_calls.Has("hangup"));
+    }
+
+    [Fact]
+    public async Task Retransmitted_request_gets_the_same_response_again_without_repeating_the_effect()
+    {
+        await RegisterAsync(_alice);
+        // A resposta do REGISTER "se perdeu": o cliente retransmite (mesmo Call-ID, CSeq e branch)
+        await _alice.SendAsync($"REGISTER sip:test SIP/2.0\r\nVia: SIP/2.0/UDP {_alice.Ep};branch=z9hG4bKreg1001;rport\r\nFrom: <sip:1001@test>;tag=r1001\r\nTo: <sip:1001@test>\r\nCall-ID: reg-1001\r\nCSeq: 1 REGISTER\r\nContact: <sip:1001@{_alice.Ep}>\r\nExpires: 300\r\nMax-Forwards: 70\r\nContent-Length: 0\r\n\r\n", _proxyEp);
+        var again = await _alice.RecvAsync();
+        Assert.Equal(200, again.StatusCode);
+        Assert.Equal("1 REGISTER", again.Get("CSeq"));
+    }
+
+    [Fact]
+    public async Task Invite_from_an_address_other_than_the_callers_registration_is_forbidden()
+    {
+        await RegisterAsync(_alice);
+        await RegisterAsync(_bob);
+        using var impostor = new Ua("1001", IPAddress.Parse("127.0.0.2"));
+        await SendInviteAsync("1001", "2001", impostor);
+        Assert.Equal(100, (await impostor.RecvAsync()).StatusCode);
+        Assert.Equal(403, (await impostor.RecvAsync()).StatusCode);
+        Assert.False(_calls.Has("create:1001>2001"));
+    }
+}

@@ -4,7 +4,8 @@ namespace AudioRelay;
 
 /// <summary>Resultado de uma alocação: para onde o chamador (A) e o destino (B) mandam o áudio.</summary>
 /// <param name="Created">false = a sessão já existia (PUT repetido pela Central é idempotente).</param>
-public sealed record Allocation(string CallId, int PortA, int PortB, bool Created);
+/// <param name="Released">true = esta chamada já foi liberada/cancelada aqui: o PUT é recusado (não reabre).</param>
+public sealed record Allocation(string CallId, int PortA, int PortB, bool Created, bool Released = false);
 
 /// <summary>
 /// Sessões de áudio do nó. A faixa [PortMin, PortMax] é dividida em slots de 4 portas; cada chamada ocupa um
@@ -29,6 +30,11 @@ public sealed class SessionManager : IDisposable
     private readonly Dictionary<string, Session> _byCall = new(StringComparer.Ordinal);
     private readonly Session?[] _slots;
 
+    // Marcas de chamadas já liberadas (inclusive DELETE que chegou ANTES do PUT): um PUT atrasado ou repetido
+    // da mesma chamada não reabre a sessão. Mesma ideia do 'released' sem participantes no serviço de Ramal.
+    private readonly Dictionary<string, DateTime> _released = new(StringComparer.Ordinal);
+    public static readonly TimeSpan TombstoneTtl = TimeSpan.FromMinutes(10);
+
     public SessionManager(NodeOptions o, Action<string> log)
     {
         _o = o;
@@ -51,6 +57,8 @@ public sealed class SessionManager : IDisposable
         {
             if (_byCall.TryGetValue(callId, out var existing))
                 return new Allocation(callId, existing.Relay.PortA, existing.Relay.PortB, Created: false);
+            if (_released.ContainsKey(callId))
+                return new Allocation(callId, 0, 0, Created: false, Released: true);
 
             for (var slot = 0; slot < _slots.Length && created is null; slot++)
             {
@@ -78,12 +86,16 @@ public sealed class SessionManager : IDisposable
         return new Allocation(callId, created.Relay.PortA, created.Relay.PortB, Created: true);
     }
 
-    /// <summary>Idempotente: liberar uma sessão que não existe devolve false e não é erro.</summary>
+    /// <summary>
+    /// Idempotente: liberar uma sessão que não existe devolve false e não é erro. Em qualquer caso a chamada fica
+    /// marcada como liberada: um PUT dela que chegue depois (atrasado na rede) é recusado.
+    /// </summary>
     public bool Release(string callId, string reason)
     {
         Session? session;
         lock (_gate)
         {
+            _released[callId] = DateTime.UtcNow;
             if (!_byCall.Remove(callId, out session)) return false;
             _slots[session.Slot] = null;
         }
@@ -101,7 +113,11 @@ public sealed class SessionManager : IDisposable
     {
         List<string> idle;
         lock (_gate)
+        {
             idle = _byCall.Where(kv => kv.Value.Relay.IdleFor > _o.IdleTimeout).Select(kv => kv.Key).ToList();
+            var expired = DateTime.UtcNow - TombstoneTtl;
+            foreach (var old in _released.Where(kv => kv.Value < expired).Select(kv => kv.Key).ToList()) _released.Remove(old);
+        }
         foreach (var callId in idle)
             Release(callId, $"{_o.IdleTimeout.TotalSeconds:0}s sem áudio");
         return idle;

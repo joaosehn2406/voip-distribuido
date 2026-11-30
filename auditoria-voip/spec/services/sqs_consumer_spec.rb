@@ -53,4 +53,13 @@ RSpec.describe SqsConsumer do
     expect(DynamoTestTable.count).to eq(1)
     expect(client.api_requests.map { |r| r[:operation_name] }).to eq([:delete_message])
   end
+
+  it "accepts the envelope wrapped in an SNS notification (subscription without raw delivery)" do
+    wrapped = JSON.generate("Type" => "Notification", "MessageId" => "sns-1", "TopicArn" => "arn:aws:sns:us-east-1:000000000000:t",
+      "Message" => body)
+    message.body = wrapped
+    consumer.process(message)
+    expect(DynamoTestTable.count).to eq(1)
+    expect(client.api_requests.map { |r| r[:operation_name] }).to eq([:delete_message])
+  end
 end

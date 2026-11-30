@@ -65,7 +65,7 @@ Um item por nó: `node_id`, `host`, `control_url`, `port_min`, `port_max`, `tota
 
 ```bash
 docker build -t audio-relay:latest .            # nesta pasta
-dotnet test                                      # 13 testes (precisa do SDK 10, ou rode no container do SDK)
+dotnet test                                      # 14 testes (precisa do SDK 10, ou rode no container do SDK)
 ```
 
 Teste de ponta a ponta sem softphone: quatro "ramais" falam SIP com a `central-sip`, fazem duas chamadas ao mesmo tempo e trocam RTP pelos nós. Confere a escolha do nó com mais portas livres, o SDP, o áudio nos dois sentidos e a liberação no BYE. Precisa do ambiente do `infra-terraform` no ar (ver `../SUBIR.md`):
@@ -82,3 +82,7 @@ MINISTACK=http://localhost:4566 python3 audio-relay/scripts/teste_sip_audio.py <
 ```
 
 Stack: .NET 10, só o runtime (sem ASP.NET): a API de controle é um `TcpListener`. AWS SDK só para o DynamoDB.
+
+## Cancelamento antes da abertura (marca de liberação)
+
+`DELETE /sessions/{callId}` deixa uma marca no nó por 10 minutos, mesmo quando a sessão não existe. Um `PUT` da mesma chamada que chegue depois (atrasado na rede, ou o pedido que a Central abandonou por falta de resposta e cancelou) recebe `410 session_released` e não abre nada. É a mesma ideia do `released` sem participantes no serviço de Ramal. A Central manda esse DELETE sempre que um PUT fica sem resposta válida (alocação ambígua). Teste: `Delete_before_put_leaves_a_mark_and_the_late_put_does_not_open_a_session` (14 testes no total).

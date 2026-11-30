@@ -8,7 +8,9 @@
 
   <ItemGroup>
     <PackageReference Include="AWSSDK.DynamoDBv2" Version="4.1.0.2" />
+    <PackageReference Include="AWSSDK.ECS" Version="4.1.1.1" />
     <PackageReference Include="AWSSDK.SQS" Version="4.1.0.2" />
+    <PackageReference Include="AWSSDK.SimpleNotificationService" Version="4.1.0.2" />
     <PackageReference Include="Dapper" Version="2.1.100" />
     <PackageReference Include="Npgsql" Version="11.0.0" />
   </ItemGroup>

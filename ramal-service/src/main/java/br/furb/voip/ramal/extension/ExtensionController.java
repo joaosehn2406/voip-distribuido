@@ -58,6 +58,13 @@ public class ExtensionController {
             throw new ApiException(HttpStatus.BAD_REQUEST, "invalid_request", "maxConcurrentCalls deve ser >= 1.");
         }
         String owner = req.owner() == null || req.owner().isBlank() ? null : req.owner();
+        // Mesmos limites das colunas (V1__schema.sql): entrada longa é erro do cliente (400), não 500 do banco
+        if (owner != null && owner.length() > 120) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "invalid_request", "owner aceita até 120 caracteres.");
+        }
+        if (req.department() != null && req.department().length() > 60) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "invalid_request", "department aceita até 60 caracteres.");
+        }
 
         extensions.upsert(number, owner, req.department(), status, max);
         return extensions.find(number).orElseThrow(() -> notFound(number));

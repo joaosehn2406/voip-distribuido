@@ -1,23 +1,32 @@
 require "aws-sdk-dynamodb"
+require "set"
 
-# Tabela DynamoDB das chamadas encerradas (padrão "chamadas"), chave de partição call_id.
+# Tabela DynamoDB das chamadas encerradas (padrão "chamadas", chave call_id) + inbox das mensagens
+# processadas (padrão "auditoria-mensagens", chave message_id).
 #
-# Gravação = upsert idempotente em dois passos atômicos e condicionais:
-#   1. grava os dados da chamada, só se o call_id é novo ou já tem exatamente o mesmo conteúdo
-#      (impressão digital); senão, Conflict;
-#   2. registra o messageId no mapa "messages" do item, só se ele é novo ou já tem o mesmo envelope;
-#      senão, Conflict. O valor antigo diz se a mensagem já tinha sido processada (:duplicate).
-# Se o processo cair entre os passos, a reentrega refaz o passo 1 (sem efeito) e completa o 2.
+# Gravação = UMA transação DynamoDB (TransactWriteItems), tudo ou nada (R1):
+#   1. registra o messageId no inbox, só se ele é novo;
+#   2. grava os dados da chamada, só se o call_id é novo ou já tem exatamente o mesmo conteúdo
+#      (impressão digital), e acrescenta o messageId ao conjunto message_ids do item.
+# O efeito e a prova de que a mensagem foi processada nunca existem um sem o outro. Se a transação for
+# cancelada pela condição 1, a mensagem já foi processada: mesmo envelope = :duplicate (nada é reescrito,
+# nem updated_at), envelope diferente = Conflict. O inbox é global: o mesmo messageId em outra chamada
+# também é detectado.
 #
-# Configuração: DYNAMODB_CALLS_TABLE, AWS_REGION e, no MiniStack, DYNAMODB_ENDPOINT.
+# Configuração: DYNAMODB_CALLS_TABLE, DYNAMODB_INBOX_TABLE, AWS_REGION e, no MiniStack, DYNAMODB_ENDPOINT.
 class CallRepository
   class Conflict < StandardError; end
 
   LIST_FIELDS = Call::FIELDS.map(&:to_s).freeze
   CLIENT_LOCK = Mutex.new
+  MAX_ATTEMPTS = 5
 
   def self.table_name
     ENV.fetch("DYNAMODB_CALLS_TABLE", "chamadas")
+  end
+
+  def self.inbox_table_name
+    ENV.fetch("DYNAMODB_INBOX_TABLE", "auditoria-mensagens")
   end
 
   def self.client_options
@@ -40,28 +49,46 @@ class CallRepository
     end
   end
 
-  attr_reader :client, :table_name
+  attr_reader :client, :table_name, :inbox_table_name
 
-  def initialize(client: nil, table_name: nil)
+  def initialize(client: nil, table_name: nil, inbox_table_name: nil)
     @client = client || self.class.client
     @table_name = table_name || self.class.table_name
+    @inbox_table_name = inbox_table_name || self.class.inbox_table_name
   end
 
   def upsert(call, call_fingerprint:, message_id:, envelope_fingerprint:)
-    write_call(call, call_fingerprint)
-    old = client.update_item(table_name: table_name, key: { "call_id" => call.call_id },
-      update_expression: "SET #messages.#mid = :efp",
-      condition_expression: "attribute_not_exists(#messages.#mid) OR #messages.#mid = :efp",
-      expression_attribute_names: { "#messages" => "messages", "#mid" => message_id },
-      expression_attribute_values: { ":efp" => envelope_fingerprint },
-      return_values: "ALL_OLD").attributes
-    old&.dig("messages", message_id) ? :duplicate : :processed
-  rescue Aws::DynamoDB::Errors::ConditionalCheckFailedException
-    raise Conflict, "messageId already used with different content"
+    attempt = 0
+    begin
+      attempt += 1
+      now = Call.timestamp(Time.now)
+      client.transact_write_items(transact_items: [
+        { put: { table_name: inbox_table_name,
+                 item: { "message_id" => message_id, "call_id" => call.call_id,
+                         "envelope_fingerprint" => envelope_fingerprint, "processed_at" => now },
+                 condition_expression: "attribute_not_exists(message_id)" } },
+        { update: call_update(call, call_fingerprint, message_id, now) },
+      ])
+      :processed
+    rescue Aws::DynamoDB::Errors::TransactionCanceledException => e
+      outcome = cancelled_outcome(e, call, call_fingerprint, message_id, envelope_fingerprint)
+      return outcome unless outcome == :retry
+      raise if attempt >= MAX_ATTEMPTS
+
+      sleep(rand * 0.05 * attempt) # outra réplica mexendo no mesmo item ao mesmo tempo: tenta de novo
+      retry
+    end
+  end
+
+  # Usado pelos testes e pela inspeção: os messageIds que produziram o efeito desta chamada.
+  def message_ids(call_id)
+    item = client.get_item(table_name: table_name, key: { "call_id" => call_id }, consistent_read: true,
+      projection_expression: "message_ids").item
+    item ? item.fetch("message_ids", Set.new).to_a.sort : []
   end
 
   def find(call_id)
-    return nil if call_id.to_s.empty? || call_id.to_s.bytesize > 1024
+    return nil if call_id.to_s.empty? || call_id.to_s.bytesize > CallCompletedProcessor::MAX_CALL_ID_BYTES
 
     names = {}
     item = client.get_item(table_name: table_name, key: { "call_id" => call_id },
@@ -109,25 +136,39 @@ class CallRepository
 
   private
 
-  def write_call(call, call_fingerprint)
-    now = Call.timestamp(Time.now)
+  def call_update(call, call_fingerprint, message_id, now)
     names = {}
-    values = { ":now" => now, ":empty" => {}, ":cfp" => call_fingerprint }
+    values = { ":now" => now, ":cfp" => call_fingerprint, ":mid" => Set[message_id] }
     fields = call.to_item.except("call_id").merge("call_fingerprint" => call_fingerprint, "updated_at" => now)
     sets = fields.each_with_index.map do |(attribute, value), index|
       values[":v#{index}"] = value
       "#{name_ref(names, attribute)} = :v#{index}"
     end
     created = name_ref(names, "created_at")
-    messages = name_ref(names, "messages")
-    sets << "#{created} = if_not_exists(#{created}, :now)" << "#{messages} = if_not_exists(#{messages}, :empty)"
+    sets << "#{created} = if_not_exists(#{created}, :now)"
     condition = "attribute_not_exists(#{name_ref(names, 'call_id')}) OR #{name_ref(names, 'call_fingerprint')} = :cfp"
+    { table_name: table_name, key: { "call_id" => call.call_id },
+      update_expression: "SET #{sets.join(', ')} ADD #{name_ref(names, 'message_ids')} :mid",
+      condition_expression: condition, expression_attribute_names: names, expression_attribute_values: values }
+  end
 
-    client.update_item(table_name: table_name, key: { "call_id" => call.call_id },
-      update_expression: "SET #{sets.join(', ')}", condition_expression: condition,
-      expression_attribute_names: names, expression_attribute_values: values)
-  rescue Aws::DynamoDB::Errors::ConditionalCheckFailedException
-    raise Conflict, "callId already used with different content"
+  # Transação cancelada: decide pelo estado gravado (leitura forte), não pela ordem dos motivos.
+  def cancelled_outcome(error, call, call_fingerprint, message_id, envelope_fingerprint)
+    codes = Array(error.respond_to?(:cancellation_reasons) ? error.cancellation_reasons : nil).map { |r| r.respond_to?(:code) ? r.code : r[:code] }
+    return :retry if codes.include?("TransactionConflict")
+
+    processed = client.get_item(table_name: inbox_table_name, key: { "message_id" => message_id },
+      consistent_read: true).item
+    if processed
+      return :duplicate if processed["envelope_fingerprint"] == envelope_fingerprint
+
+      raise Conflict, "messageId already used with different content"
+    end
+    stored = client.get_item(table_name: table_name, key: { "call_id" => call.call_id }, consistent_read: true,
+      projection_expression: "call_fingerprint").item
+    raise Conflict, "callId already used with different content" if stored && stored["call_fingerprint"] != call_fingerprint
+
+    :retry
   end
 
   # Todo atributo vai por placeholder (#a0, #a1...): status, caller etc. são palavras reservadas no DynamoDB.

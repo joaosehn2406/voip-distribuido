@@ -97,6 +97,7 @@ public sealed class MediaNodeAudioRelay(
             using var response = await http.SendAsync(put, timeout.Token);
             if (!response.IsSuccessStatusCode)
             {
+                // Recusa explícita (503 sem portas, 410 prazo/compensada): o nó não alocou nada
                 refused.Add($"{node.NodeId}: HTTP {(int)response.StatusCode}");
                 log.LogWarning("Nó {Node} recusou a chamada {CallId} ({Status}); tentando o próximo",
                     node.NodeId, callId, (int)response.StatusCode);
@@ -106,15 +107,49 @@ public sealed class MediaNodeAudioRelay(
                 ?? throw new AudioUnavailableException($"Resposta vazia do nó {node.NodeId}");
             return new AudioEndpoint(node.NodeId, node.ControlUrl, body.Host ?? node.Host, body.PortA, body.PortB);
         }
-        catch (Exception ex) when (ex is HttpRequestException or AudioUnavailableException ||
-                                   (ex is OperationCanceledException && !ct.IsCancellationRequested))
+        catch (Exception ex) when (ex is HttpRequestException or AudioUnavailableException or System.Text.Json.JsonException
+                                       or OperationCanceledException)
         {
+            // Sem resposta válida NÃO quer dizer que o nó não alocou (a resposta pode ter se perdido no caminho).
+            // Cancela essa tentativa no nó: o DELETE deixa uma marca lá, então nem um PUT atrasado reabre a sessão.
+            // Só conexão recusada/sem rota garante que o pedido nem saiu.
+            if (ex is not HttpRequestException { HttpRequestError: HttpRequestError.ConnectionError }) CancelAmbiguous(node, callId);
+            if (ex is OperationCanceledException && ct.IsCancellationRequested) throw;
             refused.Add($"{node.NodeId}: {ex.Message}");
             log.LogWarning("Nó {Node} indisponível para a chamada {CallId} ({Error}); tentando o próximo",
                 node.NodeId, callId, ex.Message);
             return null;
         }
     }
+
+    /// <summary>
+    /// Alocação ambígua (prazo estourou, conexão caiu, resposta ilegível): DELETE em segundo plano, com algumas
+    /// tentativas (o nó pode estar congelado). Se nada disso chegar, o nó ainda recusa o PUT vencido (410) e
+    /// libera sozinho a sessão sem áudio (IDLE_TIMEOUT_SECONDS).
+    /// </summary>
+    private void CancelAmbiguous(MediaNode node, string callId) => _ = Task.Run(async () =>
+    {
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                await ReleaseAsync(node.ControlUrl, callId, "alocação sem resposta a tempo (cancelamento)", CancellationToken.None);
+                return;
+            }
+            catch (Exception ex) when (attempt < 6)
+            {
+                log.LogDebug("Cancelamento da alocação de {CallId} no {Node} falhou ({Error}); tentativa {Attempt}",
+                    callId, node.NodeId, ex.Message, attempt);
+                await Task.Delay(TimeSpan.FromSeconds(Math.Min(30, 2 << attempt)));
+            }
+            catch (Exception ex)
+            {
+                log.LogWarning("Não consegui cancelar a alocação de {CallId} no {Node} ({Error}); o nó a libera por inatividade",
+                    callId, node.NodeId, ex.Message);
+                return;
+            }
+        }
+    });
 
     public async Task ReleaseAsync(string controlUrl, string callId, string reason, CancellationToken ct)
     {

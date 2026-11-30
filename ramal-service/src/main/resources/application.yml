@@ -25,3 +25,11 @@ ramal:
   chaos:
     latency-ms: ${CHAOS_LATENCY_MS:0}
     failure-rate: ${CHAOS_FAILURE_RATE:0}
+  # Consumidor do evento call.completed (assinatura do tópico SNS chamadas-encerradas na fila deste serviço).
+  # Libera a sessão da chamada (se a liberação HTTP da Central não chegou) e mantém estatísticas por ramal.
+  # Fila vazia = consumidor desligado (ex.: docker compose isolado, sem MiniStack).
+  events:
+    queue-url: ${EVENTS_QUEUE_URL:}
+    endpoint: ${SQS_ENDPOINT:}
+    region: ${AWS_REGION:us-east-1}
+    visibility-timeout: ${EVENTS_VISIBILITY_TIMEOUT:60}

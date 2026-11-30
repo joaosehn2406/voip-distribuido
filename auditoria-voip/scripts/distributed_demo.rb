@@ -26,7 +26,7 @@ wait_for = lambda do |&block|
   Timeout.timeout(45) { loop { result = block.call; break result if result; sleep 0.2 } }
 end
 item = ->(event) { repository.client.get_item(table_name: repository.table_name, key: { "call_id" => JSON.parse(event)["payload"]["callId"] }).item }
-messages_of = ->(event) { item.call(event)&.fetch("messages", {})&.keys || [] }
+messages_of = ->(event) { item.call(event)&.fetch("message_ids", [])&.to_a || [] }
 one_call_one_message = ->(event) { item.call(event) && messages_of.call(event) == [JSON.parse(event)["messageId"]] }
 
 begin

@@ -1,0 +1,1087 @@
+diff --git a/src/Central.Api/Central.Api.csproj b/src/Central.Api/Central.Api.csproj
+index b25f91d..95d4138 100644
+--- a/src/Central.Api/Central.Api.csproj
++++ b/src/Central.Api/Central.Api.csproj
+@@ -7,7 +7,7 @@
+   </PropertyGroup>
+ 
+   <ItemGroup>
+-    <PackageReference Include="AWSSDK.ECS" Version="4.1.1.1" />
++    <PackageReference Include="AWSSDK.DynamoDBv2" Version="4.1.0.2" />
+     <PackageReference Include="AWSSDK.SQS" Version="4.1.0.2" />
+     <PackageReference Include="Dapper" Version="2.1.100" />
+     <PackageReference Include="Npgsql" Version="11.0.0" />
+diff --git a/src/Central.Api/Config/CentralOptions.cs b/src/Central.Api/Config/CentralOptions.cs
+index c80cd5d..e209a1f 100644
+--- a/src/Central.Api/Config/CentralOptions.cs
++++ b/src/Central.Api/Config/CentralOptions.cs
+@@ -21,18 +21,13 @@ public sealed class CentralOptions
+     // Serviço de Ramal (Java). Definido = substitui a mídia simulada (autorização + compensação entre serviços)
+     public string? RamalServiceUrl { get; init; }
+ 
+-    // Áudio sob demanda: uma task ECS (audio-relay) por chamada, disparada no INVITE e parada no fim da chamada.
++    // Áudio pelos nós de mídia (media-1, media-2): relays RTP persistentes que publicam heartbeat no DynamoDB.
++    // A Central faz Scan na tabela, escolhe o nó com mais portas livres e abre a sessão da chamada nele.
+     // Desligado = o áudio vai direto entre os ramais, como antes.
+     public bool AudioRelayEnabled { get; init; }
+-    public string AudioCluster { get; init; } = "";
+-    public string AudioTaskDefinition { get; init; } = "";             // família (usa a revisão ACTIVE mais nova)
+-    public string AudioContainerName { get; init; } = "audio-relay";
+-    public string AudioNetworkMode { get; init; } = "awsvpc";          // awsvpc (Fargate) ou host
+-    public string[] AudioSubnets { get; init; } = [];
+-    public string[] AudioSecurityGroups { get; init; } = [];
+-    public string? AudioPublicHost { get; init; }                      // endereço fixo das tasks (modo host/NAT); null = IP da task
+-    public int AudioPortBase { get; init; } = 40000;                   // chamada usa 4 portas UDP: base + slot*4 (slot 0..999)
+-    public int AudioStartTimeoutMs { get; init; } = 8000;              // prazo para a task ter endereço; passou, compensa
++    public string AudioNodesTable { get; init; } = "media-nodes";      // tabela DynamoDB dos heartbeats
++    public int AudioNodeStaleSeconds { get; init; } = 15;              // heartbeat mais velho que isso = nó morto
++    public int AudioStartTimeoutMs { get; init; } = 3000;              // prazo para alocar a sessão; passou, compensa
+ 
+     // Regras de chamada
+     public int RingTimeoutSeconds { get; init; } = 30;
+@@ -55,8 +50,6 @@ public sealed class CentralOptions
+         static int Int(string k, int d) => Env(k) is { } v ? int.Parse(v, CultureInfo.InvariantCulture) : d;
+         static double Dbl(string k, double d) => Env(k) is { } v ? double.Parse(v, CultureInfo.InvariantCulture) : d;
+         static bool Bool(string k) => Env(k) is { } v && v.Equals("true", StringComparison.OrdinalIgnoreCase);
+-        static string[] List(string k) =>
+-            Env(k)?.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries) ?? [];
+ 
+         var d = new CentralOptions();
+         return new CentralOptions
+@@ -71,14 +64,8 @@ public sealed class CentralOptions
+             MediaTimeoutMs = Int("MEDIA_TIMEOUT_MS", d.MediaTimeoutMs),
+             RamalServiceUrl = Env("RAMAL_SERVICE_URL"),
+             AudioRelayEnabled = Bool("AUDIO_RELAY_ENABLED"),
+-            AudioCluster = Env("AUDIO_CLUSTER") ?? d.AudioCluster,
+-            AudioTaskDefinition = Env("AUDIO_TASK_DEFINITION") ?? d.AudioTaskDefinition,
+-            AudioContainerName = Env("AUDIO_CONTAINER_NAME") ?? d.AudioContainerName,
+-            AudioNetworkMode = Env("AUDIO_NETWORK_MODE") ?? d.AudioNetworkMode,
+-            AudioSubnets = List("AUDIO_SUBNETS"),
+-            AudioSecurityGroups = List("AUDIO_SECURITY_GROUPS"),
+-            AudioPublicHost = Env("AUDIO_PUBLIC_HOST"),
+-            AudioPortBase = Int("AUDIO_PORT_BASE", d.AudioPortBase),
++            AudioNodesTable = Env("AUDIO_NODES_TABLE") ?? d.AudioNodesTable,
++            AudioNodeStaleSeconds = Int("AUDIO_NODE_STALE_SECONDS", d.AudioNodeStaleSeconds),
+             AudioStartTimeoutMs = Int("AUDIO_START_TIMEOUT_MS", d.AudioStartTimeoutMs),
+             RingTimeoutSeconds = Int("RING_TIMEOUT_SECONDS", d.RingTimeoutSeconds),
+             ConnectingStaleSeconds = Int("CONNECTING_STALE_SECONDS", d.ConnectingStaleSeconds),
+diff --git a/src/Central.Api/Data/Schema.cs b/src/Central.Api/Data/Schema.cs
+index 170e681..2bb8e16 100644
+--- a/src/Central.Api/Data/Schema.cs
++++ b/src/Central.Api/Data/Schema.cs
+@@ -31,14 +31,24 @@ public static class Schema
+         );
+         CREATE INDEX IF NOT EXISTS ix_calls_status ON calls (status, started_at);
+ 
+-        -- Áudio sob demanda: task audio-relay da chamada (bancos antigos ganham as colunas aqui)
++        -- Áudio: sessão da chamada num nó de mídia (bancos antigos ganham as colunas aqui)
+         ALTER TABLE calls ADD COLUMN IF NOT EXISTS audio          boolean NOT NULL DEFAULT false;
+-        ALTER TABLE calls ADD COLUMN IF NOT EXISTS audio_task_arn text;
++        ALTER TABLE calls ADD COLUMN IF NOT EXISTS audio_node     text;
++        ALTER TABLE calls ADD COLUMN IF NOT EXISTS audio_node_url text;
+         ALTER TABLE calls ADD COLUMN IF NOT EXISTS audio_host     text;
+         ALTER TABLE calls ADD COLUMN IF NOT EXISTS audio_port_a   int;
+         ALTER TABLE calls ADD COLUMN IF NOT EXISTS audio_port_b   int;
+-        -- Slot de portas de cada chamada (base + slot*4); 1000 chamadas simultâneas antes de repetir
+-        CREATE SEQUENCE IF NOT EXISTS audio_slot_seq MINVALUE 0 MAXVALUE 999 START 0 CYCLE;
++
++        -- Compensações que falharam (ramal ou nó de mídia fora do ar no fim da chamada): o sweep tenta de novo
++        CREATE TABLE IF NOT EXISTS pending_releases (
++            call_id         text NOT NULL,
++            kind            text NOT NULL CHECK (kind IN ('ramal','audio')),
++            target          text,
++            attempts        int NOT NULL DEFAULT 0,
++            next_attempt_at timestamptz NOT NULL DEFAULT now(),
++            last_error      text,
++            PRIMARY KEY (call_id, kind)
++        );
+ 
+         CREATE TABLE IF NOT EXISTS outbox (
+             message_id   uuid PRIMARY KEY,
+diff --git a/src/Central.Api/Domain/CallService.cs b/src/Central.Api/Domain/CallService.cs
+index 30e124e..4b3aa4c 100644
+--- a/src/Central.Api/Domain/CallService.cs
++++ b/src/Central.Api/Domain/CallService.cs
+@@ -16,6 +16,13 @@ public sealed class CallService(
+     NpgsqlDataSource ds, IMediaClient media, IAudioRelay audio, CentralOptions options, ILogger<CallService> log)
+ {
+     private sealed class ExtRow { public string Number { get; set; } = ""; public string Status { get; set; } = ""; }
++    private sealed class PendingRelease
++    {
++        public string CallId { get; set; } = "";
++        public string Kind { get; set; } = "";
++        public string? Target { get; set; }
++        public int Attempts { get; set; }
++    }
+ 
+     // ---------- API (entrada assíncrona: R3) ----------
+ 
+@@ -25,7 +32,7 @@ public sealed class CallService(
+         await conn.ExecuteAsync("INSERT INTO extensions (number) VALUES (@number) ON CONFLICT (number) DO NOTHING", new { number });
+     }
+ 
+-    /// <param name="audio">true = a chamada ganha uma task de áudio (se AUDIO_RELAY_ENABLED). As chamadas SIP pedem.</param>
++    /// <param name="audio">true = a chamada ganha uma sessão num nó de mídia (se AUDIO_RELAY_ENABLED). As chamadas SIP pedem.</param>
+     public async Task<string> RequestCallAsync(string caller, string callee, bool audio, CancellationToken ct)
+     {
+         var callId = $"call-{DateTime.UtcNow:yyyyMMdd}-{Guid.NewGuid().ToString("N")[..8]}";
+@@ -73,7 +80,7 @@ public sealed class CallService(
+     public async Task<Transition> CompleteAsync(string callId, string[] fromStatuses, string outcome, CancellationToken ct)
+     {
+         string? mediaToRelease = null;
+-        string? audioToStop = null;
++        string? audioToRelease = null;
+         await using (var conn = await ds.OpenConnectionAsync(ct))
+         await using (var tx = await conn.BeginTransactionAsync(ct))
+         {
+@@ -101,11 +108,11 @@ public sealed class CallService(
+                 new { messageId, body }, tx);
+             await tx.CommitAsync(ct);
+             mediaToRelease = call.MediaSessionId is null ? null : callId;
+-            audioToStop = call.AudioTaskArn;
++            audioToRelease = call.AudioNodeUrl;
+         }
+ 
+         if (mediaToRelease is not null) await TryReleaseMediaAsync(mediaToRelease);
+-        if (audioToStop is not null) await TryStopAudioAsync(audioToStop, $"chamada {callId} encerrada ({outcome})");
++        if (audioToRelease is not null) await TryReleaseAudioAsync(audioToRelease, callId, $"chamada encerrada ({outcome})");
+         log.LogInformation("Chamada {CallId} encerrada: {Outcome}", callId, outcome);
+         return Transition.Ok;
+     }
+@@ -114,23 +121,23 @@ public sealed class CallService(
+ 
+     public async Task<bool> FailAsync(string callId, string reason, string[] fromStatuses, CancellationToken ct)
+     {
+-        string? audioToStop;
++        string? audioToRelease;
+         await using (var conn = await ds.OpenConnectionAsync(ct))
+         await using (var tx = await conn.BeginTransactionAsync(ct))
+         {
+             var updated = (await conn.QueryAsync<string?>("""
+                 UPDATE calls SET status = 'failed', failure_reason = @reason, ring_deadline = NULL, updated_at = now()
+                 WHERE call_id = @callId AND status = ANY(@fromStatuses)
+-                RETURNING audio_task_arn
++                RETURNING audio_node_url
+                 """, new { callId, reason, fromStatuses }, tx)).ToList();
+             if (updated.Count == 0) return false; // já tratada por outra réplica/etapa
+-            audioToStop = updated[0];
++            audioToRelease = updated[0];
+             await ReleaseExtensionsAsync(conn, tx, callId);
+             await tx.CommitAsync(ct);
+         }
+ 
+         await TryReleaseMediaAsync(callId);
+-        if (audioToStop is not null) await TryStopAudioAsync(audioToStop, $"chamada {callId} falhou ({reason})");
++        if (audioToRelease is not null) await TryReleaseAudioAsync(audioToRelease, callId, $"chamada falhou ({reason})");
+         log.LogWarning("Chamada {CallId} falhou ({Reason}); ramais liberados (compensação)", callId, reason);
+         return true;
+     }
+@@ -180,41 +187,29 @@ public sealed class CallService(
+         return (true, call);
+     }
+ 
+-    public async Task<bool> MarkRingingAsync(string callId, string mediaSessionId, AudioEndpoint? audioEndpoint, CancellationToken ct)
++    public async Task<bool> MarkRingingAsync(string callId, string mediaSessionId, CancellationToken ct)
+     {
+         await using var conn = await ds.OpenConnectionAsync(ct);
+         var rows = await conn.ExecuteAsync("""
+             UPDATE calls SET status = 'ringing', media_session_id = @mediaSessionId,
+-                             audio_host = @host, audio_port_a = @portA, audio_port_b = @portB,
+                              ring_deadline = now() + make_interval(secs => @secs), updated_at = now()
+             WHERE call_id = @callId AND status = 'connecting'
+-            """, new
+-        {
+-            callId, mediaSessionId,
+-            host = audioEndpoint?.Host, portA = audioEndpoint?.PortA, portB = audioEndpoint?.PortB,
+-            secs = (double)options.RingTimeoutSeconds,
+-        });
++            """, new { callId, mediaSessionId, secs = (double)options.RingTimeoutSeconds });
+         return rows == 1;
+     }
+ 
+-    /// <summary>Slot de portas da task de áudio (sequência no banco: único entre todas as réplicas).</summary>
+-    public async Task<int> NextAudioSlotAsync(CancellationToken ct)
+-    {
+-        await using var conn = await ds.OpenConnectionAsync(ct);
+-        return (int)await conn.ExecuteScalarAsync<long>("SELECT nextval('audio_slot_seq')");
+-    }
+-
+     /// <summary>
+-    /// Grava o ARN da task de áudio assim que o ECS a aceita. Daí em diante qualquer réplica consegue derrubá-la
++    /// Grava a sessão de áudio assim que o nó de mídia a abre. Daí em diante qualquer réplica consegue liberá-la
+     /// (inclusive o sweep, se este worker morrer). false = a chamada já saiu de 'connecting'.
+     /// </summary>
+-    public async Task<bool> SaveAudioTaskAsync(string callId, string taskArn, CancellationToken ct)
++    public async Task<bool> SaveAudioAsync(string callId, AudioEndpoint endpoint, CancellationToken ct)
+     {
+         await using var conn = await ds.OpenConnectionAsync(ct);
+         return await conn.ExecuteAsync("""
+-            UPDATE calls SET audio_task_arn = @taskArn, updated_at = now()
++            UPDATE calls SET audio_node = @Node, audio_node_url = @ControlUrl, audio_host = @Host,
++                             audio_port_a = @PortA, audio_port_b = @PortB, updated_at = now()
+             WHERE call_id = @callId AND status = 'connecting'
+-            """, new { callId, taskArn }) == 1;
++            """, new { callId, endpoint.Node, endpoint.ControlUrl, endpoint.Host, endpoint.PortA, endpoint.PortB }) == 1;
+     }
+ 
+     /// <summary>Chamadas tocando além do prazo viram 'missed'; 'connecting' esquecidas (worker morreu — F2) são compensadas.</summary>
+@@ -233,6 +228,52 @@ public sealed class CallService(
+             if (await CompleteAsync(id, [CallStatus.Ringing], CallOutcome.Missed, ct) == Transition.Ok) done++;
+         foreach (var id in stale)
+             if (await FailAsync(id, "connecting_timeout", [CallStatus.Connecting], ct)) done++;
++        return done + await RetryPendingReleasesAsync(ct);
++    }
++
++    /// <summary>
++    /// Tenta de novo as liberações (ramal / nó de mídia) que falharam no fim de uma chamada, com backoff.
++    /// Cada réplica "aluga" as pendências vencidas por 30 s, então duas réplicas não tentam a mesma juntas.
++    /// </summary>
++    public async Task<int> RetryPendingReleasesAsync(CancellationToken ct)
++    {
++        List<PendingRelease> due;
++        await using (var conn = await ds.OpenConnectionAsync(ct))
++        {
++            due = (await conn.QueryAsync<PendingRelease>("""
++                UPDATE pending_releases SET attempts = attempts + 1, next_attempt_at = now() + interval '30 seconds'
++                WHERE (call_id, kind) IN (
++                    SELECT call_id, kind FROM pending_releases WHERE next_attempt_at <= now()
++                    ORDER BY next_attempt_at LIMIT 20 FOR UPDATE SKIP LOCKED)
++                RETURNING call_id, kind, target, attempts
++                """)).ToList();
++        }
++
++        var done = 0;
++        foreach (var p in due)
++        {
++            try
++            {
++                if (p.Kind == "ramal") await media.ReleaseSessionAsync(p.CallId, ct);
++                else if (p.Target is not null) await audio.ReleaseAsync(p.Target, p.CallId, "liberação pendente", ct);
++                await using var conn = await ds.OpenConnectionAsync(ct);
++                await conn.ExecuteAsync("DELETE FROM pending_releases WHERE call_id = @CallId AND kind = @Kind", p);
++                log.LogInformation("Liberação pendente ({Kind}) da chamada {CallId} concluída na tentativa {Attempt}",
++                    p.Kind, p.CallId, p.Attempts + 1);
++                done++;
++            }
++            catch (Exception ex) when (!ct.IsCancellationRequested)
++            {
++                var wait = Math.Min(60, Math.Pow(2, Math.Min(p.Attempts, 6)));
++                await using var conn = await ds.OpenConnectionAsync(ct);
++                await conn.ExecuteAsync("""
++                    UPDATE pending_releases SET next_attempt_at = now() + make_interval(secs => @wait), last_error = @error
++                    WHERE call_id = @CallId AND kind = @Kind
++                    """, new { wait, error = ex.Message, p.CallId, p.Kind });
++                log.LogWarning("Liberação pendente ({Kind}) da chamada {CallId} falhou de novo ({Error}); próxima em {Wait:N0}s",
++                    p.Kind, p.CallId, ex.Message, wait);
++            }
++        }
+         return done;
+     }
+ 
+@@ -249,13 +290,30 @@ public sealed class CallService(
+     private async Task TryReleaseMediaAsync(string callId)
+     {
+         try { await media.ReleaseSessionAsync(callId, CancellationToken.None); }
+-        catch (Exception ex) { log.LogWarning(ex, "Falha ao liberar mídia da chamada {CallId}", callId); }
++        catch (Exception ex) { await EnqueueReleaseAsync(callId, "ramal", null, ex); }
++    }
++
++    /// <summary>Liberação que falhou vira pendência: o sweep tenta de novo até o serviço voltar.</summary>
++    private async Task EnqueueReleaseAsync(string callId, string kind, string? target, Exception error)
++    {
++        log.LogWarning("Falha ao liberar a sessão ({Kind}) da chamada {CallId} ({Error}); nova tentativa automática",
++            kind, callId, error.Message);
++        try
++        {
++            await using var conn = await ds.OpenConnectionAsync();
++            await conn.ExecuteAsync("""
++                INSERT INTO pending_releases (call_id, kind, target, last_error, next_attempt_at)
++                VALUES (@callId, @kind, @target, @message, now() + interval '2 seconds')
++                ON CONFLICT (call_id, kind) DO UPDATE SET target = EXCLUDED.target, last_error = EXCLUDED.last_error
++                """, new { callId, kind, target, message = error.Message });
++        }
++        catch (Exception ex) { log.LogError(ex, "Não consegui registrar a liberação pendente ({Kind}) da chamada {CallId}", kind, callId); }
+     }
+ 
+-    // Se o StopTask falhar, a task termina sozinha depois de IDLE_TIMEOUT_SECONDS sem áudio.
+-    private async Task TryStopAudioAsync(string taskArn, string reason)
++    // Se o DELETE falhar, vira pendência (e, de qualquer forma, o nó libera a sessão sozinho após IDLE_TIMEOUT_SECONDS sem áudio).
++    private async Task TryReleaseAudioAsync(string controlUrl, string callId, string reason)
+     {
+-        try { await audio.StopAsync(taskArn, reason, CancellationToken.None); }
+-        catch (Exception ex) { log.LogWarning(ex, "Falha ao parar a task de áudio {Task}", taskArn); }
++        try { await audio.ReleaseAsync(controlUrl, callId, reason, CancellationToken.None); }
++        catch (Exception ex) { await EnqueueReleaseAsync(callId, "audio", controlUrl, ex); }
+     }
+ }
+diff --git a/src/Central.Api/Domain/Models.cs b/src/Central.Api/Domain/Models.cs
+index 0866dfd..3d30183 100644
+--- a/src/Central.Api/Domain/Models.cs
++++ b/src/Central.Api/Domain/Models.cs
+@@ -33,9 +33,10 @@ public sealed class CallRow
+     public DateTime? RingDeadline { get; set; }
+     public DateTime UpdatedAt { get; set; }
+ 
+-    // Áudio sob demanda (task audio-relay da chamada)
++    // Áudio pelo nó de mídia (sessão da chamada no media-1/media-2)
+     public bool Audio { get; set; }              // a chamada quer áudio (chamadas SIP; na API HTTP é opcional)
+-    public string? AudioTaskArn { get; set; }    // gravado assim que o ECS aceita a task (para compensar)
++    public string? AudioNode { get; set; }       // nó escolhido (o de mais portas livres no Scan)
++    public string? AudioNodeUrl { get; set; }    // API de controle do nó: gravada assim que a sessão abre (para compensar)
+     public string? AudioHost { get; set; }
+     public int? AudioPortA { get; set; }
+     public int? AudioPortB { get; set; }
+diff --git a/src/Central.Api/Media/AudioRelay.cs b/src/Central.Api/Media/AudioRelay.cs
+index 1197fa8..a1bb8d6 100644
+--- a/src/Central.Api/Media/AudioRelay.cs
++++ b/src/Central.Api/Media/AudioRelay.cs
+@@ -1,34 +1,35 @@
+-using System.Globalization;
+-using Amazon.ECS;
++using System.Net;
++using System.Net.Http.Json;
+ using Central.Api.Config;
+-using Ecs = Amazon.ECS.Model;
+ 
+ namespace Central.Api.Media;
+ 
+-/// <summary>Para onde os ramais mandam o áudio de uma chamada: a task de áudio e as duas pernas dela.</summary>
++/// <summary>Para onde os ramais mandam o áudio de uma chamada: o nó de mídia escolhido e as duas pernas da sessão.</summary>
++/// <param name="Node">Nó de mídia (media-1, media-2...).</param>
++/// <param name="ControlUrl">API de controle do nó (para liberar a sessão de qualquer réplica).</param>
+ /// <param name="PortA">Porta UDP (RTP; RTCP na seguinte) para onde o CHAMADOR envia.</param>
+ /// <param name="PortB">Porta UDP (RTP; RTCP na seguinte) para onde o DESTINO envia.</param>
+-public sealed record AudioEndpoint(string TaskArn, string Host, int PortA, int PortB);
++public sealed record AudioEndpoint(string Node, string ControlUrl, string Host, int PortA, int PortB);
+ 
+ public sealed class AudioUnavailableException(string message) : Exception(message);
+ 
+ /// <summary>
+-/// Áudio sob demanda: uma task ECS (audio-relay) por chamada, que só existe enquanto os ramais querem conversar.
+-/// Mais um passo da saga do CallWorker, com compensação (StopTask) se a chamada falhar ou terminar.
++/// Áudio pelos nós de mídia (media-1, media-2): relays RTP persistentes, cada um com a sua faixa de portas UDP.
++/// Mais um passo da saga do CallWorker, com compensação (liberar a sessão no nó) se a chamada falhar ou terminar.
+ /// </summary>
+ public interface IAudioRelay
+ {
+     bool Enabled { get; }
+ 
+     /// <summary>
+-    /// Dispara a task de áudio da chamada e devolve o endereço dela.
+-    /// <paramref name="onLaunched"/> recebe o ARN assim que o ECS aceita a task, para gravar no banco: daí em
+-    /// diante qualquer réplica consegue derrubá-la. Se devolver false, a chamada já acabou e a task cai na hora.
++    /// Escolhe o nó com mais portas livres (Scan na tabela media-nodes) e abre a sessão da chamada nele.
++    /// <paramref name="onAllocated"/> grava a sessão no banco: daí em diante qualquer réplica consegue liberá-la.
++    /// Se devolver false, a chamada já acabou e a sessão é liberada na hora.
+     /// </summary>
+-    Task<AudioEndpoint> StartAsync(string callId, int slot, Func<string, Task<bool>> onLaunched, CancellationToken ct);
++    Task<AudioEndpoint> AllocateAsync(string callId, Func<AudioEndpoint, Task<bool>> onAllocated, CancellationToken ct);
+ 
+-    /// <summary>Idempotente: parar uma task que já parou não é erro.</summary>
+-    Task StopAsync(string taskArn, string reason, CancellationToken ct);
++    /// <summary>Idempotente: liberar uma sessão que não existe mais não é erro.</summary>
++    Task ReleaseAsync(string controlUrl, string callId, string reason, CancellationToken ct);
+ }
+ 
+ /// <summary>AUDIO_RELAY_ENABLED desligado: o áudio vai direto entre os ramais.</summary>
+@@ -36,103 +37,95 @@ public sealed class DisabledAudioRelay : IAudioRelay
+ {
+     public bool Enabled => false;
+ 
+-    public Task<AudioEndpoint> StartAsync(string callId, int slot, Func<string, Task<bool>> onLaunched, CancellationToken ct) =>
+-        throw new InvalidOperationException("Áudio sob demanda desligado (AUDIO_RELAY_ENABLED).");
++    public Task<AudioEndpoint> AllocateAsync(string callId, Func<AudioEndpoint, Task<bool>> onAllocated, CancellationToken ct) =>
++        throw new InvalidOperationException("Áudio pelos nós de mídia desligado (AUDIO_RELAY_ENABLED).");
+ 
+-    public Task StopAsync(string taskArn, string reason, CancellationToken ct) => Task.CompletedTask;
++    public Task ReleaseAsync(string controlUrl, string callId, string reason, CancellationToken ct) => Task.CompletedTask;
+ }
+ 
+-public sealed class EcsAudioRelay(IAmazonECS ecs, CentralOptions opt, ILogger<EcsAudioRelay> log) : IAudioRelay
++public sealed class MediaNodeAudioRelay(
++    IMediaNodeDirectory directory, IHttpClientFactory httpFactory, CentralOptions opt, ILogger<MediaNodeAudioRelay> log)
++    : IAudioRelay
+ {
++    public const string HttpClientName = "media-nodes";
++
++    /// <summary>Prazo de cada PUT num nó. O nó recusa (410) o pedido que chegar depois disso: sem sessão órfã.</summary>
++    public static readonly TimeSpan NodeTimeout = TimeSpan.FromSeconds(2);
++
+     public bool Enabled => true;
+ 
+-    public async Task<AudioEndpoint> StartAsync(string callId, int slot, Func<string, Task<bool>> onLaunched, CancellationToken ct)
++    public async Task<AudioEndpoint> AllocateAsync(string callId, Func<AudioEndpoint, Task<bool>> onAllocated, CancellationToken ct)
+     {
+-        // Portas por chamada: no modo host várias tasks dividem o mesmo IP; em awsvpc não faz mal.
+-        var portA = opt.AudioPortBase + slot * 4;
+-        var portB = portA + 2;
+-        var awsvpc = opt.AudioNetworkMode == "awsvpc";
+-
+-        var request = new Ecs.RunTaskRequest
+-        {
+-            Cluster = opt.AudioCluster,
+-            TaskDefinition = opt.AudioTaskDefinition,
+-            Count = 1,
+-            LaunchType = awsvpc ? LaunchType.FARGATE : LaunchType.EC2,
+-            StartedBy = "central",
+-            Overrides = new Ecs.TaskOverride
+-            {
+-                ContainerOverrides =
+-                [
+-                    new Ecs.ContainerOverride
+-                    {
+-                        Name = opt.AudioContainerName,
+-                        Environment =
+-                        [
+-                            new Ecs.KeyValuePair { Name = "CALL_ID", Value = callId },
+-                            new Ecs.KeyValuePair { Name = "RTP_PORT_A", Value = portA.ToString(CultureInfo.InvariantCulture) },
+-                            new Ecs.KeyValuePair { Name = "RTP_PORT_B", Value = portB.ToString(CultureInfo.InvariantCulture) },
+-                        ],
+-                    },
+-                ],
+-            },
+-        };
+-        if (awsvpc)
++        var all = await directory.ScanAsync(ct);
++        var candidates = MediaNodeSelector.Rank(all, DateTimeOffset.UtcNow, TimeSpan.FromSeconds(opt.AudioNodeStaleSeconds));
++        if (candidates.Count == 0)
++            throw new AudioUnavailableException(
++                $"Nenhum nó de mídia vivo com portas livres em {opt.AudioNodesTable} ({all.Count} nó(s) na tabela)");
++
++        var http = httpFactory.CreateClient(HttpClientName);
++        var refused = new List<string>();
++        foreach (var node in candidates)
+         {
+-            request.NetworkConfiguration = new Ecs.NetworkConfiguration
+-            {
+-                AwsvpcConfiguration = new Ecs.AwsVpcConfiguration
+-                {
+-                    Subnets = [.. opt.AudioSubnets],
+-                    SecurityGroups = [.. opt.AudioSecurityGroups],
+-                    AssignPublicIp = AssignPublicIp.DISABLED,
+-                },
+-            };
+-        }
++            var endpoint = await TryAllocateAsync(http, node, callId, refused, ct);
++            if (endpoint is null) continue;
+ 
+-        var run = await ecs.RunTaskAsync(request, ct);
+-        var task = run.Tasks?.FirstOrDefault();
+-        if (task is null)
+-        {
+-            var why = string.Join("; ", (run.Failures ?? []).Select(f => $"{f.Reason} {f.Detail}".Trim()));
+-            throw new AudioUnavailableException($"ECS não criou a task de áudio: {(why.Length > 0 ? why : "sem detalhes")}");
++            log.LogInformation("Chamada {CallId}: áudio no {Node} ({Free} portas livres no último heartbeat), " +
++                               "chamador -> {Host}:{PortA}, destino -> {Host}:{PortB}",
++                callId, node.NodeId, node.FreePorts, endpoint.Host, endpoint.PortA, endpoint.Host, endpoint.PortB);
++
++            if (!await onAllocated(endpoint))
++            {
++                await ReleaseAsync(endpoint.ControlUrl, callId, "chamada encerrada enquanto o áudio era alocado", CancellationToken.None);
++                throw new AudioUnavailableException($"A chamada {callId} terminou enquanto o áudio era alocado.");
++            }
++            return endpoint;
+         }
+ 
+-        var arn = task.TaskArn;
+-        log.LogInformation("Task de áudio {Task} disparada para a chamada {CallId} (portas {PortA} e {PortB})",
+-            arn, callId, portA, portB);
++        throw new AudioUnavailableException($"Nenhum nó de mídia aceitou a chamada {callId}: {string.Join("; ", refused)}");
++    }
+ 
+-        if (!await onLaunched(arn))
++    /// <summary>PUT /sessions/{callId} no nó. null = nó cheio ou fora do ar (a Central tenta o próximo).</summary>
++    private async Task<AudioEndpoint?> TryAllocateAsync(HttpClient http, MediaNode node, string callId, List<string> refused, CancellationToken ct)
++    {
++        try
+         {
+-            await StopAsync(arn, "chamada encerrada enquanto o áudio subia", CancellationToken.None);
+-            throw new AudioUnavailableException($"A chamada {callId} terminou enquanto a task de áudio subia.");
++            using var put = new HttpRequestMessage(HttpMethod.Put, SessionUri(node.ControlUrl, callId));
++            put.Headers.Add("X-Request-Deadline",
++                DateTimeOffset.UtcNow.Add(NodeTimeout).ToUnixTimeMilliseconds().ToString(System.Globalization.CultureInfo.InvariantCulture));
++            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
++            timeout.CancelAfter(NodeTimeout);
++            using var response = await http.SendAsync(put, timeout.Token);
++            if (!response.IsSuccessStatusCode)
++            {
++                refused.Add($"{node.NodeId}: HTTP {(int)response.StatusCode}");
++                log.LogWarning("Nó {Node} recusou a chamada {CallId} ({Status}); tentando o próximo",
++                    node.NodeId, callId, (int)response.StatusCode);
++                return null;
++            }
++            var body = await response.Content.ReadFromJsonAsync<NodeSession>(ct)
++                ?? throw new AudioUnavailableException($"Resposta vazia do nó {node.NodeId}");
++            return new AudioEndpoint(node.NodeId, node.ControlUrl, body.Host ?? node.Host, body.PortA, body.PortB);
+         }
+-
+-        // Endereço fixo (modo host / NAT): não precisa esperar; a task termina de subir enquanto o destino toca.
+-        if (opt.AudioPublicHost is { } fixedHost) return new AudioEndpoint(arn, fixedHost, portA, portB);
+-
+-        // awsvpc: o endereço é o IP da ENI da task, que aparece pouco depois do RunTask.
+-        while (true)
++        catch (Exception ex) when (ex is HttpRequestException or AudioUnavailableException ||
++                                   (ex is OperationCanceledException && !ct.IsCancellationRequested))
+         {
+-            var desc = await ecs.DescribeTasksAsync(new Ecs.DescribeTasksRequest { Cluster = opt.AudioCluster, Tasks = [arn] }, ct);
+-            var t = desc.Tasks?.FirstOrDefault();
+-            if (t?.LastStatus == "STOPPED")
+-                throw new AudioUnavailableException($"A task de áudio parou antes de atender: {t.StoppedReason}");
+-
+-            var ip = t?.Attachments?
+-                .SelectMany(a => a.Details ?? [])
+-                .FirstOrDefault(d => d.Name == "privateIPv4Address")?.Value;
+-            if (!string.IsNullOrEmpty(ip)) return new AudioEndpoint(arn, ip, portA, portB);
+-
+-            await Task.Delay(250, ct);
++            refused.Add($"{node.NodeId}: {ex.Message}");
++            log.LogWarning("Nó {Node} indisponível para a chamada {CallId} ({Error}); tentando o próximo",
++                node.NodeId, callId, ex.Message);
++            return null;
+         }
+     }
+ 
+-    public async Task StopAsync(string taskArn, string reason, CancellationToken ct)
++    public async Task ReleaseAsync(string controlUrl, string callId, string reason, CancellationToken ct)
+     {
+-        // O ECS limita o motivo a 255 caracteres
+-        var why = reason.Length > 255 ? reason[..255] : reason;
+-        await ecs.StopTaskAsync(new Ecs.StopTaskRequest { Cluster = opt.AudioCluster, Task = taskArn, Reason = why }, ct);
+-        log.LogInformation("Task de áudio {Task} parada ({Reason})", taskArn, why);
++        var http = httpFactory.CreateClient(HttpClientName);
++        using var response = await http.DeleteAsync(SessionUri(controlUrl, callId), ct);
++        if (response.StatusCode != HttpStatusCode.NotFound) response.EnsureSuccessStatusCode();
++        log.LogInformation("Sessão de áudio da chamada {CallId} liberada em {Node} ({Reason})", callId, controlUrl, reason);
+     }
++
++    private static Uri SessionUri(string controlUrl, string callId) =>
++        new($"{controlUrl.TrimEnd('/')}/sessions/{Uri.EscapeDataString(callId)}");
++
++    private sealed record NodeSession(string? Node, string? Host, int PortA, int PortB);
+ }
+diff --git b/src/Central.Api/Media/MediaNodes.cs b/src/Central.Api/Media/MediaNodes.cs
+new file mode 100644
+index 0000000..94abccb
+--- /dev/null
++++ b/src/Central.Api/Media/MediaNodes.cs
+@@ -0,0 +1,73 @@
++using System.Globalization;
++using Amazon.DynamoDBv2;
++using Amazon.DynamoDBv2.Model;
++using Central.Api.Config;
++
++namespace Central.Api.Media;
++
++/// <summary>Um nó de mídia (media-1, media-2...) como aparece no último heartbeat dele na tabela media-nodes.</summary>
++/// <param name="Host">Endereço que os ramais alcançam (vai no SDP).</param>
++/// <param name="ControlUrl">API de controle do nó (PUT/DELETE /sessions/{callId}).</param>
++/// <param name="LastHeartbeat">Segundos Unix do último heartbeat (o nó publica a cada 5 s).</param>
++public sealed record MediaNode(string NodeId, string Host, string ControlUrl, int FreePorts, int TotalPorts, long LastHeartbeat);
++
++/// <summary>Onde a Central descobre os nós de mídia vivos.</summary>
++public interface IMediaNodeDirectory
++{
++    Task<IReadOnlyList<MediaNode>> ScanAsync(CancellationToken ct);
++}
++
++/// <summary>Scan na tabela media-nodes (DynamoDB). Poucos itens (um por nó): o Scan inteiro é barato.</summary>
++public sealed class DynamoMediaNodeDirectory(IAmazonDynamoDB ddb, CentralOptions opt) : IMediaNodeDirectory
++{
++    public async Task<IReadOnlyList<MediaNode>> ScanAsync(CancellationToken ct)
++    {
++        var nodes = new List<MediaNode>();
++        Dictionary<string, AttributeValue>? startKey = null;
++        do
++        {
++            var page = await ddb.ScanAsync(new ScanRequest
++            {
++                TableName = opt.AudioNodesTable,
++                ConsistentRead = true,
++                ExclusiveStartKey = startKey,
++            }, ct);
++            foreach (var item in page.Items ?? [])
++                if (TryParse(item) is { } node) nodes.Add(node);
++            startKey = page.LastEvaluatedKey is { Count: > 0 } k ? k : null;
++        } while (startKey is not null);
++        return nodes;
++    }
++
++    /// <summary>Item incompleto (ex.: escrito à mão) é ignorado em vez de derrubar a chamada.</summary>
++    public static MediaNode? TryParse(Dictionary<string, AttributeValue> item)
++    {
++        string? S(string k) => item.TryGetValue(k, out var v) && !string.IsNullOrEmpty(v.S) ? v.S : null;
++        long? N(string k) => item.TryGetValue(k, out var v) && long.TryParse(v.N, NumberStyles.Integer, CultureInfo.InvariantCulture, out var n) ? n : null;
++
++        if (S("node_id") is not { } id || S("host") is not { } host || S("control_url") is not { } url ||
++            N("free_ports") is not { } free || N("last_heartbeat") is not { } beat)
++            return null;
++        return new MediaNode(id, host, url, (int)free, (int)(N("total_ports") ?? free), beat);
++    }
++}
++
++public static class MediaNodeSelector
++{
++    /// <summary>Uma chamada ocupa 4 portas no nó (RTP + RTCP de cada perna).</summary>
++    public const int PortsPerCall = 4;
++
++    /// <summary>
++    /// Candidatos em ordem de preferência: só nós com heartbeat recente e espaço para uma chamada, do que tem
++    /// MAIS portas livres para o que tem menos (empate: nome do nó, para a escolha ser determinística).
++    /// </summary>
++    public static IReadOnlyList<MediaNode> Rank(IEnumerable<MediaNode> nodes, DateTimeOffset now, TimeSpan stale)
++    {
++        var oldest = now.ToUnixTimeSeconds() - (long)stale.TotalSeconds;
++        return nodes
++            .Where(n => n.LastHeartbeat >= oldest && n.FreePorts >= PortsPerCall)
++            .OrderByDescending(n => n.FreePorts)
++            .ThenBy(n => n.NodeId, StringComparer.Ordinal)
++            .ToList();
++    }
++}
+diff --git a/src/Central.Api/Media/RamalHttpClient.cs b/src/Central.Api/Media/RamalHttpClient.cs
+index 34d1249..fc27aba 100644
+--- a/src/Central.Api/Media/RamalHttpClient.cs
++++ b/src/Central.Api/Media/RamalHttpClient.cs
+@@ -48,7 +48,10 @@ public sealed class RamalHttpClient(IHttpClientFactory httpFactory, ILogger<Rama
+     public async Task ReleaseSessionAsync(string callId, CancellationToken ct)
+     {
+         var http = httpFactory.CreateClient(HttpClientName);
+-        using var response = await http.DeleteAsync($"sessions/{Uri.EscapeDataString(callId)}", ct);
++        // Compensação: prazo curto. Se o ramal estiver fora, a liberação vira pendência e o sweep tenta de novo.
++        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
++        timeout.CancelAfter(TimeSpan.FromSeconds(5));
++        using var response = await http.DeleteAsync($"sessions/{Uri.EscapeDataString(callId)}", timeout.Token);
+         response.EnsureSuccessStatusCode();
+         log.LogInformation("Sessão da chamada {CallId} liberada no serviço de ramal", callId);
+     }
+diff --git a/src/Central.Api/Program.cs b/src/Central.Api/Program.cs
+index ba1721a..59bbb45 100644
+--- a/src/Central.Api/Program.cs
++++ b/src/Central.Api/Program.cs
+@@ -1,4 +1,4 @@
+-using Amazon.ECS;
++using Amazon.DynamoDBv2;
+ using Amazon.SQS;
+ using Central.Api.Config;
+ using Central.Api.Data;
+@@ -17,7 +17,8 @@ builder.Services.AddSingleton(options);
+ builder.Services.AddSingleton(NpgsqlDataSource.Create(options.ConnectionString));
+ builder.Services.AddSingleton<IAmazonSQS>(_ =>
+ {
+-    var cfg = new AmazonSQSConfig();
++    // Falha rápido com o broker fora (R6/F6): a outbox guarda o evento e o OutboxPublisher tenta de novo com backoff
++    var cfg = new AmazonSQSConfig { Timeout = TimeSpan.FromSeconds(10), MaxErrorRetry = 1 };
+     if (options.AwsEndpointUrl is { } url)
+     {
+         cfg.ServiceURL = url;                    // MiniStack: http://ministack:4566
+@@ -39,19 +40,21 @@ if (options.RamalServiceUrl is { } ramalUrl)
+ else builder.Services.AddSingleton<IMediaClient, SimulatedMediaClient>();
+ if (options.AudioRelayEnabled)
+ {
+-    // Áudio sob demanda: uma task ECS (audio-relay) por chamada
+-    builder.Services.AddSingleton<IAmazonECS>(_ =>
++    // Nós de mídia (media-1, media-2): Scan na tabela media-nodes + sessão por chamada no nó escolhido
++    builder.Services.AddSingleton<IAmazonDynamoDB>(_ =>
+     {
+-        var cfg = new AmazonECSConfig();
++        var cfg = new AmazonDynamoDBConfig { Timeout = TimeSpan.FromSeconds(5), MaxErrorRetry = 1 };
+         if (options.AwsEndpointUrl is { } url)
+         {
+             cfg.ServiceURL = url;                // MiniStack
+             cfg.AuthenticationRegion = options.AwsRegion;
+         }
+         else cfg.RegionEndpoint = Amazon.RegionEndpoint.GetBySystemName(options.AwsRegion);
+-        return new AmazonECSClient(cfg);         // AWS real: credenciais da task role
++        return new AmazonDynamoDBClient(cfg);    // AWS real: credenciais da task role
+     });
+-    builder.Services.AddSingleton<IAudioRelay, EcsAudioRelay>();
++    builder.Services.AddHttpClient(MediaNodeAudioRelay.HttpClientName, c => c.Timeout = TimeSpan.FromSeconds(5));
++    builder.Services.AddSingleton<IMediaNodeDirectory, DynamoMediaNodeDirectory>();
++    builder.Services.AddSingleton<IAudioRelay, MediaNodeAudioRelay>();
+ }
+ else builder.Services.AddSingleton<IAudioRelay, DisabledAudioRelay>();
+ builder.Services.AddSingleton<CallService>();
+@@ -104,7 +107,7 @@ app.MapPost("/calls", async (CreateCallRequest req, CallService svc, Cancellatio
+     if (req.Caller.Trim() == req.Callee.Trim())
+         return Results.BadRequest(new { error = "caller e callee devem ser diferentes" });
+ 
+-    // "audio": true sobe a task de áudio também para chamadas pela API (padrão false: carga sem softphones)
++    // "audio": true aloca áudio num nó de mídia também para chamadas pela API (padrão false: carga sem softphones)
+     var id = await svc.RequestCallAsync(req.Caller.Trim(), req.Callee.Trim(), req.Audio ?? false, ct);
+     return Results.Accepted($"/calls/{id}", new { callId = id, status = CallStatus.Requested });
+ });
+@@ -140,8 +143,8 @@ public sealed record CallView(string CallId, string Caller, string Callee, strin
+ {
+     public static CallView From(CallRow c) =>
+         new(c.CallId, c.Caller, c.Callee, c.Status, c.Outcome, c.FailureReason, c.StartedAt, c.AnsweredAt, c.EndedAt,
+-            c.Audio ? new AudioView(c.AudioTaskArn, c.AudioHost, c.AudioPortA, c.AudioPortB) : null);
++            c.Audio ? new AudioView(c.AudioNode, c.AudioHost, c.AudioPortA, c.AudioPortB) : null);
+ }
+ 
+-/// <summary>Task de áudio da chamada: o chamador manda para host:portA, o destino para host:portB.</summary>
+-public sealed record AudioView(string? TaskArn, string? Host, int? PortA, int? PortB);
++/// <summary>Sessão de áudio da chamada no nó de mídia: o chamador manda para host:portA, o destino para host:portB.</summary>
++public sealed record AudioView(string? Node, string? Host, int? PortA, int? PortB);
+diff --git a/src/Central.Api/Sip/SdpRewriter.cs b/src/Central.Api/Sip/SdpRewriter.cs
+index 46916e0..860cf8f 100644
+--- a/src/Central.Api/Sip/SdpRewriter.cs
++++ b/src/Central.Api/Sip/SdpRewriter.cs
+@@ -1,7 +1,7 @@
+ namespace Central.Api.Sip;
+ 
+ /// <summary>
+-/// Faz o áudio passar pela task de áudio: troca o endereço (c=) e a porta do m=audio pelos do relay.
++/// Faz o áudio passar pelo nó de mídia: troca o endereço (c=) e a porta do m=audio pelos do relay.
+ /// Outras mídias (vídeo, segundo áudio) são desligadas (porta 0), e candidatos ICE e a=rtcp são removidos
+ /// para os softphones não tentarem um caminho direto. O RTCP vai na porta seguinte à do RTP (padrão).
+ /// </summary>
+diff --git a/src/Central.Api/Sip/SipHosting.cs b/src/Central.Api/Sip/SipHosting.cs
+index 37b42dd..023a85e 100644
+--- a/src/Central.Api/Sip/SipHosting.cs
++++ b/src/Central.Api/Sip/SipHosting.cs
+@@ -9,15 +9,15 @@ public sealed class SipCallsAdapter(CallService svc) : ISipCalls
+ {
+     public Task RegisterAsync(string number, CancellationToken ct) => svc.RegisterExtensionAsync(number, ct);
+ 
+-    // Chamada SIP = ramais de verdade querendo conversar: pede a task de áudio (se o áudio sob demanda estiver ligado)
++    // Chamada SIP = ramais de verdade querendo conversar: pede áudio num nó de mídia (se AUDIO_RELAY_ENABLED)
+     public Task<string> CreateCallAsync(string caller, string callee, CancellationToken ct) =>
+         svc.RequestCallAsync(caller, callee, audio: true, ct);
+ 
+     public async Task<AudioEndpoint?> GetAudioAsync(string callId, CancellationToken ct)
+     {
+         var c = await svc.GetAsync(callId, ct);
+-        return c is { AudioTaskArn: { } arn, AudioHost: { } host, AudioPortA: { } a, AudioPortB: { } b }
+-            ? new AudioEndpoint(arn, host, a, b)
++        return c is { AudioNode: { } node, AudioNodeUrl: { } url, AudioHost: { } host, AudioPortA: { } a, AudioPortB: { } b }
++            ? new AudioEndpoint(node, url, host, a, b)
+             : null;
+     }
+ 
+diff --git a/src/Central.Api/Sip/SipProxy.cs b/src/Central.Api/Sip/SipProxy.cs
+index be56914..ec709aa 100644
+--- a/src/Central.Api/Sip/SipProxy.cs
++++ b/src/Central.Api/Sip/SipProxy.cs
+@@ -17,15 +17,15 @@ public interface ISipCalls
+     Task RejectedAsync(string callId, CancellationToken ct);
+     Task HangupAsync(string callId, CancellationToken ct);
+ 
+-    /// <summary>Task de áudio da chamada; null = sem relay (o áudio vai direto entre os ramais).</summary>
++    /// <summary>Sessão de áudio da chamada no nó de mídia; null = sem relay (o áudio vai direto entre os ramais).</summary>
+     Task<AudioEndpoint?> GetAudioAsync(string callId, CancellationToken ct) => Task.FromResult<AudioEndpoint?>(null);
+ }
+ 
+ /// <summary>
+ /// Registrar + proxy SIP com estado (UDP). Os clientes (MicroSIP) falam SIP de verdade com a Central:
+-/// REGISTER, INVITE, 180/200, ACK, BYE, CANCEL. O áudio (RTP) NÃO passa por aqui. Sem task de áudio o SDP é
+-/// repassado intacto e os ramais trocam mídia diretamente; com a task de áudio da chamada, o SDP é reescrito
+-/// para os dois lados mandarem o áudio para ela (chamador → perna A, destino → perna B).
++/// REGISTER, INVITE, 180/200, ACK, BYE, CANCEL. O áudio (RTP) NÃO passa por aqui. Sem nó de mídia o SDP é
++/// repassado intacto e os ramais trocam mídia diretamente; com a sessão da chamada num nó de mídia (media-1,
++/// media-2), o SDP é reescrito para os dois lados mandarem o áudio para ela (chamador → perna A, destino → perna B).
+ /// O INVITE só é encaminhado ao destino depois que o fluxo distribuído (reserva dos ramais, etc.) leva a
+ /// chamada ao estado 'ringing'; se falhar, o chamador recebe um erro SIP (486/404/503).
+ /// </summary>
+@@ -244,11 +244,11 @@ public sealed class SipProxy(CentralOptions opt, ISipCalls calls, ILogger<SipPro
+             return;
+         }
+ 
+-        // Áudio sob demanda: o worker já disparou a task de áudio; o SDP passa a apontar para ela.
++        // O worker já alocou a sessão no nó de mídia; o SDP passa a apontar para ela.
+         d.Audio = await calls.GetAudioAsync(id, _cts.Token);
+         if (d.Audio is { } a)
+-            log.LogInformation("Chamada {Id}: áudio pela task {Task} em {Host} (chamador -> {PortA}, destino -> {PortB})",
+-                id, a.TaskArn, a.Host, a.PortA, a.PortB);
++            log.LogInformation("Chamada {Id}: áudio pelo {Node} em {Host} (chamador -> {PortA}, destino -> {PortB})",
++                id, a.Node, a.Host, a.PortA, a.PortB);
+ 
+         // Fluxo aprovado: agora sim o destino toca.
+         var branch = NewBranch();
+@@ -439,7 +439,7 @@ public sealed class SipProxy(CentralOptions opt, ISipCalls calls, ILogger<SipPro
+     }
+ 
+     /// <summary>
+-    /// Com task de áudio, todo SDP que vai para o chamador aponta para a perna A do relay, e todo SDP que vai
++    /// Com nó de mídia, todo SDP que vai para o chamador aponta para a perna A do relay, e todo SDP que vai
+     /// para o destino aponta para a perna B. O relay descobre o endereço real de cada ramal pelo primeiro pacote.
+     /// </summary>
+     private static void RewriteMedia(SipMessage m, Dialog d, IPEndPoint to)
+diff --git a/src/Central.Api/Workers/CallWorker.cs b/src/Central.Api/Workers/CallWorker.cs
+index dfae4b8..b7d74ee 100644
+--- a/src/Central.Api/Workers/CallWorker.cs
++++ b/src/Central.Api/Workers/CallWorker.cs
+@@ -5,9 +5,9 @@ using Central.Api.Media;
+ namespace Central.Api.Workers;
+ 
+ /// <summary>
+-/// Processa chamadas aceitas pela API: reserva ramais → abre mídia (dependência instável) → sobe a task de áudio
+-/// (se a chamada quer áudio) → toca. Se um passo falha ou demora, compensa os anteriores (libera ramais, sessão
+-/// no ramal e task de áudio). Pode rodar em N réplicas (R4).
++/// Processa chamadas aceitas pela API: reserva ramais → abre mídia (dependência instável) → aloca o áudio num nó
++/// de mídia (se a chamada quer áudio) → toca. Se um passo falha ou demora, compensa os anteriores (libera ramais,
++/// sessão no ramal e sessão no nó de mídia). Pode rodar em N réplicas (R4).
+ /// </summary>
+ public sealed class CallWorker(
+     CallService calls, IMediaClient media, IAudioRelay audio, CentralOptions options, ILogger<CallWorker> log)
+@@ -67,20 +67,20 @@ public sealed class CallWorker(
+         {
+             var session = await mediaTask;
+ 
+-            // Áudio sob demanda: a task só sobe quando os ramais querem conversar (e só para chamadas com áudio).
++            // Áudio: sessão no nó de mídia com mais portas livres (só para chamadas com áudio).
+             AudioEndpoint? audioEndpoint = null;
+             if (call.Audio && audio.Enabled)
+             {
+-                audioEndpoint = await StartAudioAsync(call, ct);
++                audioEndpoint = await AllocateAudioAsync(call, ct);
+                 if (audioEndpoint is null) return; // falhou e já foi compensada (ou a réplica está desligando)
+             }
+ 
+-            if (!await calls.MarkRingingAsync(call.CallId, session, audioEndpoint, CancellationToken.None))
++            if (!await calls.MarkRingingAsync(call.CallId, session, CancellationToken.None))
+             {
+                 // Outro caminho (ex.: sweep) já encerrou a chamada: a sessão recém-criada precisa ser desfeita.
+                 await media.ReleaseSessionAsync(call.CallId, CancellationToken.None);
+                 if (audioEndpoint is not null)
+-                    await audio.StopAsync(audioEndpoint.TaskArn, "chamada já encerrada", CancellationToken.None);
++                    await audio.ReleaseAsync(audioEndpoint.ControlUrl, call.CallId, "chamada já encerrada", CancellationToken.None);
+             }
+         }
+         catch (Exception ex)
+@@ -91,19 +91,19 @@ public sealed class CallWorker(
+     }
+ 
+     /// <summary>
+-    /// Passo da saga: dispara a task de áudio e espera o endereço dela (AUDIO_START_TIMEOUT_MS).
+-    /// Falha ou demora → FailAsync, que libera os ramais, a sessão no ramal e derruba a task (se já tem ARN).
+-    /// Se o RunTask for cortado no meio e a task nascer mesmo assim, ela termina sozinha por inatividade.
++    /// Passo da saga: Scan na tabela media-nodes, escolhe o nó com mais portas livres e abre a sessão nele
++    /// (AUDIO_START_TIMEOUT_MS). Falha ou demora → FailAsync, que libera os ramais, a sessão no ramal e a sessão
++    /// no nó (se já foi gravada). Se o PUT for cortado no meio e a sessão abrir mesmo assim, o nó a libera
++    /// sozinho por inatividade.
+     /// </summary>
+-    private async Task<AudioEndpoint?> StartAudioAsync(CallRow call, CancellationToken ct)
++    private async Task<AudioEndpoint?> AllocateAudioAsync(CallRow call, CancellationToken ct)
+     {
+         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+         timeout.CancelAfter(options.AudioStartTimeoutMs);
+         try
+         {
+-            var slot = await calls.NextAudioSlotAsync(timeout.Token);
+-            return await audio.StartAsync(call.CallId, slot,
+-                arn => calls.SaveAudioTaskAsync(call.CallId, arn, CancellationToken.None), timeout.Token);
++            return await audio.AllocateAsync(call.CallId,
++                endpoint => calls.SaveAudioAsync(call.CallId, endpoint, CancellationToken.None), timeout.Token);
+         }
+         catch (OperationCanceledException) when (ct.IsCancellationRequested)
+         {
+@@ -111,13 +111,13 @@ public sealed class CallWorker(
+         }
+         catch (OperationCanceledException)
+         {
+-            log.LogWarning("Task de áudio não ficou pronta em {Timeout}ms na chamada {CallId}",
++            log.LogWarning("Nenhum nó de mídia alocou o áudio em {Timeout}ms na chamada {CallId}",
+                 options.AudioStartTimeoutMs, call.CallId);
+             await calls.FailAsync(call.CallId, "audio_timeout", [CallStatus.Connecting], CancellationToken.None);
+         }
+         catch (Exception ex)
+         {
+-            log.LogWarning(ex, "Falha ao subir a task de áudio da chamada {CallId}", call.CallId);
++            log.LogWarning(ex, "Falha ao alocar o áudio da chamada {CallId}", call.CallId);
+             await calls.FailAsync(call.CallId, "audio_failure", [CallStatus.Connecting], CancellationToken.None);
+         }
+         return null;
+diff --git b/tests/Central.Tests/MediaNodeTests.cs b/tests/Central.Tests/MediaNodeTests.cs
+new file mode 100644
+index 0000000..6cebacd
+--- /dev/null
++++ b/tests/Central.Tests/MediaNodeTests.cs
+@@ -0,0 +1,148 @@
++using System.Net;
++using System.Text;
++using Amazon.DynamoDBv2.Model;
++using Central.Api.Config;
++using Central.Api.Media;
++using Microsoft.Extensions.Logging.Abstractions;
++using Xunit;
++
++namespace Central.Tests;
++
++/// <summary>Escolha do nó de mídia pelo heartbeat (Scan em media-nodes) e alocação da sessão com fallback.</summary>
++public class MediaNodeTests
++{
++    private static readonly DateTimeOffset Now = DateTimeOffset.FromUnixTimeSeconds(1_800_000_000);
++    private static long Ago(int seconds) => Now.ToUnixTimeSeconds() - seconds;
++
++    private static MediaNode Node(string id, int free, int beatAgo = 1) =>
++        new(id, "10.20.1." + id[^1], $"http://{id}:10000", free, 40, Ago(beatAgo));
++
++    [Fact]
++    public void Picks_the_node_with_most_free_ports_and_skips_dead_or_full_nodes()
++    {
++        var ranked = MediaNodeSelector.Rank(
++        [
++            Node("media-1", free: 12),
++            Node("media-2", free: 36),
++            Node("media-3", free: 40, beatAgo: 20),   // heartbeat velho: nó morto
++            Node("media-4", free: 0),                  // cheio
++            Node("media-5", free: 2),                  // não cabe uma chamada (4 portas)
++        ], Now, TimeSpan.FromSeconds(15));
++
++        Assert.Equal(["media-2", "media-1"], ranked.Select(n => n.NodeId));
++    }
++
++    [Fact]
++    public void Ties_are_broken_by_node_name()
++    {
++        var ranked = MediaNodeSelector.Rank([Node("media-2", 40), Node("media-1", 40)], Now, TimeSpan.FromSeconds(15));
++        Assert.Equal("media-1", ranked[0].NodeId);
++    }
++
++    [Fact]
++    public void Parses_heartbeat_items_and_ignores_incomplete_ones()
++    {
++        var item = new Dictionary<string, AttributeValue>
++        {
++            ["node_id"] = new() { S = "media-1" },
++            ["host"] = new() { S = "10.20.1.7" },
++            ["control_url"] = new() { S = "http://10.20.1.7:10000" },
++            ["free_ports"] = new() { N = "36" },
++            ["total_ports"] = new() { N = "40" },
++            ["last_heartbeat"] = new() { N = "1800000000" },
++        };
++        Assert.Equal(new MediaNode("media-1", "10.20.1.7", "http://10.20.1.7:10000", 36, 40, 1_800_000_000),
++            DynamoMediaNodeDirectory.TryParse(item));
++
++        item.Remove("control_url");
++        Assert.Null(DynamoMediaNodeDirectory.TryParse(item));
++    }
++
++    // ---------- alocação ----------
++
++    private sealed class FakeDirectory(params MediaNode[] nodes) : IMediaNodeDirectory
++    {
++        public Task<IReadOnlyList<MediaNode>> ScanAsync(CancellationToken ct) => Task.FromResult<IReadOnlyList<MediaNode>>(nodes);
++    }
++
++    /// <summary>Responde por host: "full" = 503, "down" = conexão recusada, outro = sessão aberta.</summary>
++    private sealed class FakeNodes(Dictionary<string, string> behavior) : HttpMessageHandler, IHttpClientFactory
++    {
++        public readonly List<string> Calls = [];
++        public readonly List<long> Deadlines = [];
++
++        public HttpClient CreateClient(string name) => new(this, disposeHandler: false);
++
++        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage req, CancellationToken ct)
++        {
++            var host = req.RequestUri!.Host;
++            lock (Calls)
++            {
++                Calls.Add($"{req.Method} {host}{req.RequestUri.AbsolutePath}");
++                if (req.Headers.TryGetValues("X-Request-Deadline", out var d)) Deadlines.Add(long.Parse(d.Single()));
++            }
++            var mode = behavior.GetValueOrDefault(host, "ok");
++            if (mode == "down") throw new HttpRequestException("Connection refused");
++            if (req.Method == HttpMethod.Delete) return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NoContent));
++            if (mode == "full") return Task.FromResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable));
++            var json = $"{{\"callId\":\"x\",\"node\":\"{host}\",\"host\":\"10.0.0.9\",\"portA\":10004,\"portB\":10006}}";
++            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.Created)
++            {
++                Content = new StringContent(json, Encoding.UTF8, "application/json"),
++            });
++        }
++    }
++
++    private static MediaNodeAudioRelay Relay(FakeNodes http, params MediaNode[] nodes) =>
++        new(new FakeDirectory(nodes), http, new CentralOptions { AudioNodeStaleSeconds = 15 }, NullLogger<MediaNodeAudioRelay>.Instance);
++
++    private static MediaNode Fresh(string id, int free) =>
++        new(id, "10.20.1.1", $"http://{id}:10000", free, 40, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
++
++    [Fact]
++    public async Task Allocates_on_the_best_node_and_saves_the_session()
++    {
++        var http = new FakeNodes([]);
++        AudioEndpoint? saved = null;
++
++        var ep = await Relay(http, Fresh("media-1", 8), Fresh("media-2", 40))
++            .AllocateAsync("call-1", e => { saved = e; return Task.FromResult(true); }, CancellationToken.None);
++
++        Assert.Equal(new AudioEndpoint("media-2", "http://media-2:10000", "10.0.0.9", 10004, 10006), ep);
++        Assert.Equal(ep, saved);
++        Assert.Equal(["PUT media-2/sessions/call-1"], http.Calls);
++        // O PUT leva o prazo (~2 s à frente): o nó recusa se o pedido chegar depois disso
++        var ahead = http.Deadlines.Single() - DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
++        Assert.InRange(ahead, 1000, 2100);
++    }
++
++    [Fact]
++    public async Task Falls_back_to_the_next_node_when_the_best_is_full_or_down()
++    {
++        var http = new FakeNodes(new() { ["media-2"] = "full", ["media-3"] = "down" });
++
++        var ep = await Relay(http, Fresh("media-1", 4), Fresh("media-2", 40), Fresh("media-3", 20))
++            .AllocateAsync("call-1", _ => Task.FromResult(true), CancellationToken.None);
++
++        Assert.Equal("media-1", ep.Node);
++        Assert.Equal(["PUT media-2/sessions/call-1", "PUT media-3/sessions/call-1", "PUT media-1/sessions/call-1"], http.Calls);
++    }
++
++    [Fact]
++    public async Task Fails_when_no_node_is_alive()
++    {
++        var dead = new MediaNode("media-1", "h", "http://media-1:10000", 40, 40, DateTimeOffset.UtcNow.ToUnixTimeSeconds() - 60);
++        var ex = await Assert.ThrowsAsync<AudioUnavailableException>(() =>
++            Relay(new FakeNodes([]), dead).AllocateAsync("call-1", _ => Task.FromResult(true), CancellationToken.None));
++        Assert.Contains("Nenhum nó de mídia vivo", ex.Message);
++    }
++
++    [Fact]
++    public async Task Releases_the_session_when_the_call_ended_while_allocating()
++    {
++        var http = new FakeNodes([]);
++        await Assert.ThrowsAsync<AudioUnavailableException>(() =>
++            Relay(http, Fresh("media-1", 40)).AllocateAsync("call-1", _ => Task.FromResult(false), CancellationToken.None));
++        Assert.Equal(["PUT media-1/sessions/call-1", "DELETE media-1/sessions/call-1"], http.Calls);
++    }
++}
+diff --git a/tests/Central.Tests/SipProxyTests.cs b/tests/Central.Tests/SipProxyTests.cs
+index e0fd7a1..213a34c 100644
+--- a/tests/Central.Tests/SipProxyTests.cs
++++ b/tests/Central.Tests/SipProxyTests.cs
+@@ -131,14 +131,14 @@ public class SipProxyTests : IDisposable
+     }
+ 
+     [Fact]
+-    public async Task With_audio_task_each_side_sends_audio_to_its_relay_leg()
++    public async Task With_media_node_each_side_sends_audio_to_its_relay_leg()
+     {
+-        _calls.Audio = new AudioEndpoint("arn:aws:ecs:us-east-1:000000000000:task/c/abc", "10.20.1.7", 40000, 40002);
++        _calls.Audio = new AudioEndpoint("media-1", "http://10.20.1.7:10000", "10.20.1.7", 10000, 10002);
+         var invite = await EstablishRingingAsync();
+ 
+         // O destino recebe o SDP do chamador apontando para a perna B do relay
+         Assert.Contains("c=IN IP4 10.20.1.7\r\n", invite.Body);
+-        Assert.Contains("m=audio 40002 RTP/AVP 0\r\n", invite.Body);
++        Assert.Contains("m=audio 10002 RTP/AVP 0\r\n", invite.Body);
+         Assert.DoesNotContain("c=IN IP4 127.0.0.1", invite.Body);
+ 
+         // O chamador recebe o SDP do destino apontando para a perna A
+@@ -150,7 +150,7 @@ public class SipProxyTests : IDisposable
+         var okAtAlice = await _alice.RecvAsync();
+         Assert.Equal(200, okAtAlice.StatusCode);
+         Assert.Contains("c=IN IP4 10.20.1.7\r\n", okAtAlice.Body);
+-        Assert.Contains("m=audio 40000 RTP/AVP 0\r\n", okAtAlice.Body);
++        Assert.Contains("m=audio 10000 RTP/AVP 0\r\n", okAtAlice.Body);
+ 
+         // re-INVITE do destino (ex.: colocar em espera) chega ao chamador também apontando para a perna A
+         await _alice.SendAsync($"ACK sip:2001@{_bob.Ep} SIP/2.0\r\nVia: SIP/2.0/UDP {_alice.Ep};branch=z9hG4bKack2\r\nFrom: <sip:1001@test>;tag=ft\r\nTo: <sip:2001@test>;tag=bt\r\nCall-ID: call-abc\r\nCSeq: 1 ACK\r\nMax-Forwards: 70\r\nContent-Length: 0\r\n\r\n", _proxyEp);
+@@ -158,7 +158,7 @@ public class SipProxyTests : IDisposable
+         await _bob.SendAsync($"INVITE sip:1001@{_alice.Ep} SIP/2.0\r\nVia: SIP/2.0/UDP {_bob.Ep};branch=z9hG4bKreinv1\r\nFrom: <sip:2001@test>;tag=bt\r\nTo: <sip:1001@test>;tag=ft\r\nCall-ID: call-abc\r\nCSeq: 2 INVITE\r\nContact: <sip:2001@{_bob.Ep}>\r\nMax-Forwards: 70\r\nContent-Type: application/sdp\r\nContent-Length: {Sdp.Length}\r\n\r\n{Sdp}", _proxyEp);
+         var reInvite = await _alice.RecvAsync();
+         Assert.Equal("INVITE", reInvite.Method);
+-        Assert.Contains("m=audio 40000 RTP/AVP 0\r\n", reInvite.Body);
++        Assert.Contains("m=audio 10000 RTP/AVP 0\r\n", reInvite.Body);
+     }
+ 
+     [Fact]

@@ -1,4 +1,6 @@
 using Amazon.DynamoDBv2;
+using Amazon.ECS;
+using Amazon.SimpleNotificationService;
 using Amazon.SQS;
 using Central.Api.Config;
 using Central.Api.Data;
@@ -26,6 +28,18 @@ builder.Services.AddSingleton<IAmazonSQS>(_ =>
     }
     else cfg.RegionEndpoint = Amazon.RegionEndpoint.GetBySystemName(options.AwsRegion);
     return new AmazonSQSClient(cfg);             // credenciais via AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY
+});
+builder.Services.AddSingleton<IAmazonSimpleNotificationService>(_ =>
+{
+    // Fanout do call.completed (SNS_TOPIC_ARN): mesmos prazos curtos da fila; a outbox segura o evento se cair
+    var cfg = new AmazonSimpleNotificationServiceConfig { Timeout = TimeSpan.FromSeconds(10), MaxErrorRetry = 1 };
+    if (options.AwsEndpointUrl is { } url)
+    {
+        cfg.ServiceURL = url;
+        cfg.AuthenticationRegion = options.AwsRegion;
+    }
+    else cfg.RegionEndpoint = Amazon.RegionEndpoint.GetBySystemName(options.AwsRegion);
+    return new AmazonSimpleNotificationServiceClient(cfg);
 });
 if (options.RamalServiceUrl is { } ramalUrl)
 {
@@ -63,8 +77,21 @@ if (options.SipEnabled)
     builder.Services.AddSingleton<Central.Api.Sip.ISipCalls, Central.Api.Sip.SipCallsAdapter>();
     builder.Services.AddHostedService<Central.Api.Sip.SipHostedService>();
 }
+builder.Services.AddSingleton<IAmazonECS>(_ =>
+{
+    // Escala do Ramal pela demanda (RAMAL_SCALER_ENABLED): DescribeServices/UpdateService no serviço do Ramal
+    var cfg = new AmazonECSConfig { Timeout = TimeSpan.FromSeconds(10), MaxErrorRetry = 1 };
+    if (options.AwsEndpointUrl is { } url)
+    {
+        cfg.ServiceURL = url;
+        cfg.AuthenticationRegion = options.AwsRegion;
+    }
+    else cfg.RegionEndpoint = Amazon.RegionEndpoint.GetBySystemName(options.AwsRegion);
+    return new AmazonECSClient(cfg);
+});
 builder.Services.AddHostedService<CallWorker>();
 builder.Services.AddHostedService<OutboxPublisher>();
+builder.Services.AddHostedService<RamalScaler>();
 
 var app = builder.Build();
 

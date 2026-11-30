@@ -120,9 +120,48 @@ variable "az_count" {
 }
 
 variable "enable_nat_gateway" {
-  description = "Cria um NAT Gateway para as subnets privadas saírem para a internet (pull de imagens, APIs AWS)."
+  description = "Cria NAT Gateway para as subnets privadas saírem para a internet (pull de imagens, APIs AWS)."
   type        = bool
   default     = true
+}
+
+variable "nat_gateway_per_az" {
+  description = "Um NAT Gateway por AZ, cada subnet privada saindo pelo da sua AZ (uma AZ fora não derruba a saída das outras). false = um NAT só."
+  type        = bool
+  default     = true
+}
+
+variable "db_multi_az" {
+  description = "RDS Multi-AZ: réplica síncrona em outra AZ, com failover automático."
+  type        = bool
+  default     = true
+}
+
+########################################
+# Escala do serviço de Ramal pela demanda
+########################################
+
+variable "ramal_scaling" {
+  description = <<-EOT
+    A Central ajusta o número de réplicas do serviço de Ramal pela demanda de chamadas (ECS UpdateService):
+    uma réplica a cada calls_per_task chamadas em andamento, entre min e max. Sobe na hora; desce depois de
+    scale_in_seconds com a demanda baixa. scalers = serviços da Central que rodam o escalador (um decide por vez).
+  EOT
+  type = object({
+    enabled          = optional(bool, true)
+    service          = optional(string, "ramal")
+    min              = optional(number, 1)
+    max              = optional(number, 3)
+    calls_per_task   = optional(number, 1)
+    scale_in_seconds = optional(number, 60)
+    scalers          = optional(list(string), ["central", "central-sip"])
+  })
+  default = {}
+
+  validation {
+    condition     = var.ramal_scaling.min >= 1 && var.ramal_scaling.max >= var.ramal_scaling.min
+    error_message = "ramal_scaling: min >= 1 (o Ramal autoriza antes de a chamada tocar) e max >= min."
+  }
 }
 
 variable "service_discovery_namespace" {
@@ -137,6 +176,12 @@ variable "service_discovery_namespace" {
 
 variable "events_queue_name" {
   description = "Nome da fila das chamadas encerradas (evento call.completed). A DLQ recebe o sufixo -dlq."
+  type        = string
+  default     = "chamadas-encerradas"
+}
+
+variable "events_topic_name" {
+  description = "Tópico SNS do call.completed (fanout: uma fila por serviço interessado)."
   type        = string
   default     = "chamadas-encerradas"
 }
@@ -238,6 +283,12 @@ variable "calls_table_name" {
   description = "Tabela DynamoDB das chamadas encerradas (a Auditoria faz upsert aqui)."
   type        = string
   default     = "chamadas"
+}
+
+variable "inbox_table_name" {
+  description = "Tabela DynamoDB do inbox da Auditoria (messageIds processados)."
+  type        = string
+  default     = "auditoria-mensagens"
 }
 
 variable "media_nodes_table_name" {
@@ -344,10 +395,11 @@ variable "services" {
       ingress_from_services : outros serviços que podem chamar este nas portas acima
       ingress_cidrs         : CIDRs que podem chamar este nas portas acima
       single_instance       : nunca roda duas tasks ao mesmo tempo (porta SIP única, registros em memória)
-      sqs_role              : "producer", "consumer" ou "none" (permissões IAM na fila)
-      sqs_env               : VARIAVEL => "url" | "name" | "endpoint" (endpoint só existe no MiniStack)
+      sqs_role              : "producer" (publica no tópico), "consumer" (lê a fila events_queue) ou "none"
+      events_queue          : de qual assinante do tópico é a fila deste serviço: "auditoria" ou "ramal"
+      sqs_env               : VARIAVEL => "url" | "name" (da fila events_queue) | "topic_arn" | "endpoint" (só MiniStack)
       dynamodb_role         : "reader", "writer" ou "none" (permissões IAM nas tabelas citadas em dynamodb_env)
-      dynamodb_env          : VARIAVEL => "chamadas" | "media-nodes" (nome da tabela) | "endpoint" (só MiniStack)
+      dynamodb_env          : VARIAVEL => "chamadas" | "auditoria-mensagens" | "media-nodes" (nome da tabela) | "endpoint" (só MiniStack)
       service_url_env       : VARIAVEL => nome de outro serviço; recebe a URL HTTP dele
                               (AWS: DNS do Cloud Map; MiniStack: ALB interno emulado)
       database              : chave em var.databases
@@ -377,6 +429,7 @@ variable "services" {
     single_instance       = optional(bool, false)
 
     sqs_role          = optional(string, "none")
+    events_queue      = optional(string, "auditoria")
     sqs_env           = optional(map(string), {})
     dynamodb_role     = optional(string, "none")
     dynamodb_env      = optional(map(string), {})
@@ -401,8 +454,8 @@ variable "services" {
   }
 
   validation {
-    condition     = alltrue(flatten([for s in values(var.services) : [for v in values(s.sqs_env) : contains(["url", "name", "endpoint"], v)]]))
-    error_message = "Os valores de sqs_env devem ser \"url\", \"name\" ou \"endpoint\"."
+    condition     = alltrue(flatten([for s in values(var.services) : [for v in values(s.sqs_env) : contains(["url", "name", "topic_arn", "endpoint"], v)]]))
+    error_message = "Os valores de sqs_env devem ser \"url\", \"name\", \"topic_arn\" ou \"endpoint\"."
   }
 
   validation {
@@ -411,8 +464,8 @@ variable "services" {
   }
 
   validation {
-    condition     = alltrue(flatten([for s in values(var.services) : [for v in values(s.dynamodb_env) : contains(["chamadas", "media-nodes", "endpoint"], v)]]))
-    error_message = "Os valores de dynamodb_env devem ser \"chamadas\", \"media-nodes\" ou \"endpoint\"."
+    condition     = alltrue(flatten([for s in values(var.services) : [for v in values(s.dynamodb_env) : contains(["chamadas", "auditoria-mensagens", "media-nodes", "endpoint"], v)]]))
+    error_message = "Os valores de dynamodb_env devem ser \"chamadas\", \"auditoria-mensagens\", \"media-nodes\" ou \"endpoint\"."
   }
 
   validation {

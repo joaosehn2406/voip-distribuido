@@ -1,0 +1,844 @@
+diff --git a/.env.example b/.env.example
+index 1da9146..263af49 100644
+--- a/.env.example
++++ b/.env.example
+@@ -1,5 +1,6 @@
+ RAILS_MAX_THREADS=5
+ DYNAMODB_CALLS_TABLE=chamadas
++DYNAMODB_INBOX_TABLE=auditoria-mensagens
+ SQS_QUEUE_NAME=chamadas-encerradas
+ SQS_MAX_RECEIVE_COUNT=5
+ SQS_VISIBILITY_TIMEOUT=120
+diff --git a/Dockerfile b/Dockerfile
+index 418d2f0..30bcd21 100644
+--- a/Dockerfile
++++ b/Dockerfile
+@@ -5,7 +5,7 @@ RUN apt-get update -qq && \
+     rm -rf /var/lib/apt/lists/*
+ 
+ WORKDIR /app
+-COPY Gemfile ./
++COPY Gemfile Gemfile.lock ./
+ RUN bundle install
+ COPY . .
+ 
+diff --git a/Gemfile.lock b/Gemfile.lock
+new file mode 100644
+index 0000000..cabc813
+--- /dev/null
++++ b/Gemfile.lock
+@@ -0,0 +1,280 @@
++GEM
++  remote: https://rubygems.org/
++  specs:
++    action_text-trix (2.1.19)
++      railties
++    actioncable (8.1.4.1)
++      actionpack (= 8.1.4.1)
++      activesupport (= 8.1.4.1)
++      nio4r (~> 2.0)
++      websocket-driver (>= 0.6.1)
++      zeitwerk (~> 2.6)
++    actionmailbox (8.1.4.1)
++      actionpack (= 8.1.4.1)
++      activejob (= 8.1.4.1)
++      activerecord (= 8.1.4.1)
++      activestorage (= 8.1.4.1)
++      activesupport (= 8.1.4.1)
++      mail (>= 2.8.0)
++    actionmailer (8.1.4.1)
++      actionpack (= 8.1.4.1)
++      actionview (= 8.1.4.1)
++      activejob (= 8.1.4.1)
++      activesupport (= 8.1.4.1)
++      mail (>= 2.8.0)
++      rails-dom-testing (~> 2.2)
++    actionpack (8.1.4.1)
++      actionview (= 8.1.4.1)
++      activesupport (= 8.1.4.1)
++      nokogiri (>= 1.8.5)
++      rack (>= 2.2.4)
++      rack-session (>= 1.0.1)
++      rack-test (>= 0.6.3)
++      rails-dom-testing (~> 2.2)
++      rails-html-sanitizer (~> 1.6)
++      useragent (~> 0.16)
++    actiontext (8.1.4.1)
++      action_text-trix (~> 2.1.15)
++      actionpack (= 8.1.4.1)
++      activerecord (= 8.1.4.1)
++      activestorage (= 8.1.4.1)
++      activesupport (= 8.1.4.1)
++      globalid (>= 0.6.0)
++      nokogiri (>= 1.8.5)
++    actionview (8.1.4.1)
++      activesupport (= 8.1.4.1)
++      builder (~> 3.1)
++      erubi (~> 1.11)
++      rails-dom-testing (~> 2.2)
++      rails-html-sanitizer (~> 1.6, >= 1.7.2)
++    activejob (8.1.4.1)
++      activesupport (= 8.1.4.1)
++      globalid (>= 0.3.6)
++    activemodel (8.1.4.1)
++      activesupport (= 8.1.4.1)
++    activerecord (8.1.4.1)
++      activemodel (= 8.1.4.1)
++      activesupport (= 8.1.4.1)
++      timeout (>= 0.4.0)
++    activestorage (8.1.4.1)
++      actionpack (= 8.1.4.1)
++      activejob (= 8.1.4.1)
++      activerecord (= 8.1.4.1)
++      activesupport (= 8.1.4.1)
++      marcel (~> 1.0)
++    activesupport (8.1.4.1)
++      base64
++      bigdecimal
++      concurrent-ruby (~> 1.0, >= 1.3.1)
++      connection_pool (>= 2.2.5)
++      drb
++      i18n (>= 1.6, < 2)
++      json
++      logger (>= 1.4.2)
++      minitest (>= 5.1)
++      securerandom (>= 0.3)
++      tzinfo (~> 2.0, >= 2.0.5)
++      uri (>= 0.13.1)
++    aws-eventstream (1.4.1)
++    aws-partitions (1.1311.0)
++    aws-sdk-core (3.272.0)
++      aws-eventstream (~> 1, >= 1.4.1)
++      aws-partitions (~> 1, >= 1.992.0)
++      aws-sigv4 (~> 1.9)
++      base64
++      bigdecimal
++      jmespath (~> 1, >= 1.6.1)
++      logger
++      rexml (~> 3.4, >= 3.4.2)
++    aws-sdk-dynamodb (1.187.0)
++      aws-sdk-core (~> 3, >= 3.270.0)
++      aws-sigv4 (~> 1.5)
++    aws-sdk-sqs (1.131.0)
++      aws-sdk-core (~> 3, >= 3.270.0)
++      aws-sigv4 (~> 1.5)
++    aws-sigv4 (1.12.1)
++      aws-eventstream (~> 1, >= 1.0.2)
++    base64 (0.3.0)
++    bigdecimal (4.1.3)
++    builder (3.3.0)
++    concurrent-ruby (1.3.8)
++    connection_pool (3.0.3)
++    crass (1.0.8)
++    date (3.6.0)
++    diff-lcs (1.6.2)
++    drb (2.2.3)
++    erb (6.0.7)
++    erubi (1.13.1)
++    globalid (1.4.0)
++      activesupport (>= 6.1)
++    i18n (1.15.2)
++      concurrent-ruby (~> 1.0)
++    io-console (0.9.5)
++    irb (1.19.0)
++      pp (>= 0.6.0)
++      prism (>= 1.3.0)
++      rdoc (>= 4.0.0)
++      reline (>= 0.4.2)
++    jmespath (1.6.2)
++    json (3.2.0)
++    logger (1.7.0)
++    loofah (2.25.3)
++      crass (~> 1.0.2)
++      nokogiri (>= 1.19.5)
++    mail (2.9.1)
++      logger
++      mini_mime (>= 0.1.1)
++      net-imap
++      net-pop
++      net-smtp
++    marcel (1.2.1)
++    mini_mime (1.1.5)
++    minitest (6.1.0)
++      drb (~> 2.0)
++      prism (>= 1.5, < 3)
++    net-imap (0.6.8)
++      date
++      net-protocol
++    net-pop (0.1.2)
++      net-protocol
++    net-protocol (0.4.0)
++      timeout
++    net-smtp (0.5.2)
++      net-protocol
++    nio4r (2.7.5)
++    nokogiri (1.19.7-aarch64-linux-gnu)
++      racc (~> 1.4)
++    nokogiri (1.19.7-aarch64-linux-musl)
++      racc (~> 1.4)
++    nokogiri (1.19.7-arm-linux-gnu)
++      racc (~> 1.4)
++    nokogiri (1.19.7-arm-linux-musl)
++      racc (~> 1.4)
++    nokogiri (1.19.7-arm64-darwin)
++      racc (~> 1.4)
++    nokogiri (1.19.7-x86_64-darwin)
++      racc (~> 1.4)
++    nokogiri (1.19.7-x86_64-linux-gnu)
++      racc (~> 1.4)
++    nokogiri (1.19.7-x86_64-linux-musl)
++      racc (~> 1.4)
++    pp (0.6.4)
++      prettyprint
++    prettyprint (0.2.1)
++    prism (2.1.0-aarch64-linux-gnu)
++    prism (2.1.0-aarch64-linux-musl)
++    prism (2.1.0-arm-linux-gnu)
++    prism (2.1.0-arm-linux-musl)
++    prism (2.1.0-arm64-darwin)
++    prism (2.1.0-x86_64-darwin)
++    prism (2.1.0-x86_64-linux-gnu)
++    prism (2.1.0-x86_64-linux-musl)
++    puma (8.1.3)
++      nio4r (~> 2.0)
++    racc (1.8.1)
++    rack (3.2.9)
++    rack-session (2.1.2)
++      base64 (>= 0.1.0)
++      rack (>= 3.0.0)
++    rack-test (2.3.0)
++      rack (>= 1.3)
++    rackup (2.3.1)
++      rack (>= 3)
++    rails (8.1.4.1)
++      actioncable (= 8.1.4.1)
++      actionmailbox (= 8.1.4.1)
++      actionmailer (= 8.1.4.1)
++      actionpack (= 8.1.4.1)
++      actiontext (= 8.1.4.1)
++      actionview (= 8.1.4.1)
++      activejob (= 8.1.4.1)
++      activemodel (= 8.1.4.1)
++      activerecord (= 8.1.4.1)
++      activestorage (= 8.1.4.1)
++      activesupport (= 8.1.4.1)
++      bundler (>= 1.15.0)
++      railties (= 8.1.4.1)
++    rails-dom-testing (2.3.0)
++      activesupport (>= 5.0.0)
++      minitest
++      nokogiri (>= 1.6)
++    rails-html-sanitizer (1.7.2)
++      loofah (~> 2.25, >= 2.25.3)
++      nokogiri (>= 1.15.7, != 1.16.7, != 1.16.6, != 1.16.5, != 1.16.4, != 1.16.3, != 1.16.2, != 1.16.1, != 1.16.0.rc1, != 1.16.0)
++    railties (8.1.4.1)
++      actionpack (= 8.1.4.1)
++      activesupport (= 8.1.4.1)
++      irb (~> 1.13)
++      rackup (>= 1.0.0)
++      rake (>= 12.2)
++      thor (~> 1.0, >= 1.2.2)
++      tsort (>= 0.2)
++      zeitwerk (~> 2.6)
++    rake (13.4.2)
++    rbs (4.2.0)
++      logger
++      prism (>= 1.6.0)
++      tsort
++    rdoc (8.1.0)
++      erb
++      prism (>= 1.6.0)
++      rbs (>= 4.0.0)
++      tsort
++    reline (0.7.0)
++      io-console (~> 0.5)
++    rexml (3.4.4)
++    rspec-core (3.13.7)
++      rspec-support (~> 3.13.0)
++    rspec-expectations (3.13.6)
++      diff-lcs (>= 1.2.0, < 2.0)
++      rspec-support (~> 3.13.0)
++    rspec-mocks (3.13.9)
++      diff-lcs (>= 1.2.0, < 2.0)
++      rspec-support (~> 3.13.0)
++    rspec-rails (8.1.0)
++      actionpack (>= 7.2)
++      activesupport (>= 7.2)
++      railties (>= 7.2)
++      rspec-core (>= 3.13.0, < 5.0.0)
++      rspec-expectations (>= 3.13.0, < 5.0.0)
++      rspec-mocks (>= 3.13.0, < 5.0.0)
++      rspec-support (>= 3.13.0, < 5.0.0)
++    rspec-support (3.13.8)
++    securerandom (0.4.1)
++    thor (1.5.0)
++    timeout (0.6.1)
++    tsort (0.2.0)
++    tzinfo (2.0.6)
++      concurrent-ruby (~> 1.0)
++    uri (1.1.2)
++    useragent (0.16.11)
++    websocket-driver (0.9.0)
++      base64
++      websocket-extensions (>= 0.2.0)
++    websocket-extensions (0.2.0)
++    zeitwerk (2.8.3)
++
++PLATFORMS
++  aarch64-linux
++  aarch64-linux-gnu
++  aarch64-linux-musl
++  arm-linux-gnu
++  arm-linux-musl
++  arm64-darwin
++  x86_64-darwin
++  x86_64-linux-gnu
++  x86_64-linux-musl
++
++DEPENDENCIES
++  aws-sdk-dynamodb (~> 1)
++  aws-sdk-sqs (~> 1)
++  puma (>= 5.0)
++  rails (~> 8.1.0)
++  rspec-rails (~> 8.0)
++  tzinfo-data
++
++RUBY VERSION
++   ruby 3.3.6p108
++
++BUNDLED WITH
++   2.5.22
+diff --git a/README.md b/README.md
+index b3d2cf0..499c16c 100644
+--- a/README.md
++++ b/README.md
+@@ -66,22 +66,22 @@ curl http://localhost:3000/api/v1/calls/call-20261120-001
+ docker compose run --rm aws-setup bundle exec ruby scripts/local_dynamodb.rb show call-20261120-001
+ ```
+ 
+-Cada publicação tem um identificador SQS diferente, mas contém o mesmo `messageId` do contrato: o consumidor registra `result=processed` na primeira e `result=duplicate` na segunda, e a tabela fica com uma chamada e um `messageId`. Para publicar outro arquivo, acrescente seu caminho no container após `publish`.
++Cada publicação tem um identificador SQS diferente, mas contém o mesmo `messageId` do contrato: o consumidor registra `result=processed` na primeira e `result=duplicate` na segunda, e a tabela fica com uma chamada e um `messageId` (no item e no inbox). Para publicar outro arquivo, acrescente seu caminho no container após `publish`.
+ 
+ O consumidor usa `AWS_REGION`, `SQS_QUEUE_URL` e, opcionalmente, `SQS_ENDPOINT`; sem endpoint, o SDK usa a cadeia padrão de credenciais AWS. No Compose usam-se exclusivamente credenciais fictícias e MiniStack. Os scripts locais exigem `SQS_ENDPOINT` e `DYNAMODB_ENDPOINT` HTTP explícitos em `localhost`, `127.0.0.1`, `::1` ou `ministack`, ignoram credenciais do ambiente e usam `test/test`. Não use o nome `ministack` para um servidor remoto. `SQS_VISIBILITY_TIMEOUT` define a visibilidade em segundos (padrão 120) e `SQS_MAX_RECEIVE_COUNT` o limite de recebimentos antes da DLQ (padrão 5). Execute novamente o setup após alterar a configuração. Ajuste a visibilidade para superar o processamento normal. Mensagens inválidas e conflitos não são excluídos. O consumidor espera até 20 segundos por mensagens, termina o processamento corrente ao receber SIGTERM/SIGINT e somente remove a mensagem depois que o upsert terminou. Erros de recebimento são repetidos com backoff exponencial e jitter, limitado a 30 segundos; uma recepção bem-sucedida reinicia o intervalo.
+ 
+ A documentação do [MiniStack SQS](https://ministack.org/docs/services/sqs) lista suporte a visibilidade e DLQ, e o [código do serviço](https://github.com/ministackorg/ministack/blob/main/ministack/services/sqs.py) implementa long polling e redrive. Para verificar esses recursos na imagem configurada, execute `docker compose run --rm aws-setup bundle exec ruby scripts/check_local_sqs.rb`. O teste cria filas temporárias locais e as remove ao terminar.
+ 
+-## Upsert idempotente no DynamoDB
++## Upsert idempotente no DynamoDB (R1: efeito e messageId na mesma transação)
+ 
+-Um item por `call_id` na tabela `chamadas`, com os dados da chamada, a impressão digital do conteúdo (`call_fingerprint`), `created_at`/`updated_at` e o mapa `messages` (`messageId` → impressão digital do envelope). A gravação tem dois passos, cada um atômico e condicional (`CallRepository#upsert`):
++Duas tabelas: `chamadas` (um item por `call_id`, com os dados da chamada, a impressão digital do conteúdo `call_fingerprint`, `created_at`/`updated_at` e o conjunto `message_ids`) e o inbox `auditoria-mensagens` (um item por `messageId` processado, com a impressão digital do envelope). A gravação é **uma** `TransactWriteItems` (`CallRepository#upsert`), tudo ou nada:
+ 
+-1. `UpdateItem` grava os dados da chamada **se** o `call_id` é novo **ou** já tem a mesma impressão digital. Outro conteúdo com o mesmo `call_id` → `Conflict`.
+-2. `UpdateItem` registra o `messageId` no mapa **se** ele é novo **ou** já tem o mesmo envelope. O mesmo `messageId` com outro envelope → `Conflict`. Se já existia, o resultado é `:duplicate`; senão, `:processed`.
++1. `Put` no inbox **se** o `messageId` é novo;
++2. `Update` na chamada **se** o `call_id` é novo **ou** já tem a mesma impressão digital, acrescentando o `messageId` a `message_ids`.
+ 
+-Se o processo cair entre os passos, a reentrega refaz o passo 1 (mesmo conteúdo, sem efeito) e completa o 2. Duas réplicas processando a mesma chamada ao mesmo tempo também convergem para um item só: o DynamoDB serializa as escritas condicionais de cada item.
++Nunca existe o efeito sem o registro do `messageId`, nem o contrário: se o processo cair, a transação inteira não aconteceu e a reentrega a refaz. Se a transação for cancelada pela condição 1, a mensagem já foi processada: mesmo envelope → `:duplicate` (nada é reescrito, nem `updated_at`); envelope diferente → `Conflict`. Condição 2 → outro conteúdo para o mesmo `call_id` → `Conflict`. Conflitos vão para a DLQ. O inbox é global: o mesmo `messageId` usado em **outra** chamada também é detectado. Duas réplicas na mesma mensagem: uma grava, a outra recebe `:duplicate` (com `TransactionConflict` a transação é repetida, até 5 vezes).
+ 
+-Diferença em relação à versão com PostgreSQL: um `messageId` reaproveitado para **outro** `callId` não é mais detectado (antes havia um índice único global de mensagens). O contrato não prevê esse caso; a Central gera um `messageId` novo por evento.
++`callId` aceito tem até 1024 bytes, o mesmo limite de `GET /api/v1/calls/{call_id}`. Uma mensagem que chega embrulhada numa notificação SNS (assinatura sem *raw delivery*) é desembrulhada antes da validação.
+ 
+ Os horários são gravados como texto ISO 8601 em UTC com 6 casas decimais (`2026-11-20T14:30:00.000000Z`): a ordem do texto é a ordem do tempo, e os filtros de intervalo rodam no próprio DynamoDB.
+ 
+diff --git a/app/services/call_completed_processor.rb b/app/services/call_completed_processor.rb
+index a877bba..50eaafb 100644
+--- a/app/services/call_completed_processor.rb
++++ b/app/services/call_completed_processor.rb
+@@ -11,6 +11,7 @@ class CallCompletedProcessor
+   PAYLOAD_KEYS = %w[callId caller callee startedAt answeredAt endedAt durationSeconds status].freeze
+   REQUIRED_PAYLOAD_KEYS = (PAYLOAD_KEYS - ["answeredAt"]).freeze
+   UUID = /\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z/i
++  MAX_CALL_ID_BYTES = 1024
+   TIMESTAMP = /\A\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})\z/
+ 
+   def self.call(message, repository: nil)
+@@ -41,6 +42,8 @@ class CallCompletedProcessor
+     payload = @message["payload"]
+     object!(payload, REQUIRED_PAYLOAD_KEYS, PAYLOAD_KEYS, "payload")
+     %w[callId caller callee].each { |key| invalid!(key) unless payload[key].is_a?(String) && payload[key].match?(/\S/) }
++    # Mesmo limite da consulta GET /api/v1/calls/{call_id}: o que entra sempre pode ser lido depois
++    invalid!("callId") if payload["callId"].bytesize > MAX_CALL_ID_BYTES
+     invalid!("durationSeconds") unless payload["durationSeconds"].instance_of?(Integer) && (0..2_147_483_647).cover?(payload["durationSeconds"])
+     invalid!("status") unless Call::STATUSES.include?(payload["status"])
+     answered = payload.key?("answeredAt")
+diff --git a/app/services/call_repository.rb b/app/services/call_repository.rb
+index 9488384..1b7d465 100644
+--- a/app/services/call_repository.rb
++++ b/app/services/call_repository.rb
+@@ -1,25 +1,34 @@
+ require "aws-sdk-dynamodb"
++require "set"
+ 
+-# Tabela DynamoDB das chamadas encerradas (padrão "chamadas"), chave de partição call_id.
++# Tabela DynamoDB das chamadas encerradas (padrão "chamadas", chave call_id) + inbox das mensagens
++# processadas (padrão "auditoria-mensagens", chave message_id).
+ #
+-# Gravação = upsert idempotente em dois passos atômicos e condicionais:
+-#   1. grava os dados da chamada, só se o call_id é novo ou já tem exatamente o mesmo conteúdo
+-#      (impressão digital); senão, Conflict;
+-#   2. registra o messageId no mapa "messages" do item, só se ele é novo ou já tem o mesmo envelope;
+-#      senão, Conflict. O valor antigo diz se a mensagem já tinha sido processada (:duplicate).
+-# Se o processo cair entre os passos, a reentrega refaz o passo 1 (sem efeito) e completa o 2.
++# Gravação = UMA transação DynamoDB (TransactWriteItems), tudo ou nada (R1):
++#   1. registra o messageId no inbox, só se ele é novo;
++#   2. grava os dados da chamada, só se o call_id é novo ou já tem exatamente o mesmo conteúdo
++#      (impressão digital), e acrescenta o messageId ao conjunto message_ids do item.
++# O efeito e a prova de que a mensagem foi processada nunca existem um sem o outro. Se a transação for
++# cancelada pela condição 1, a mensagem já foi processada: mesmo envelope = :duplicate (nada é reescrito,
++# nem updated_at), envelope diferente = Conflict. O inbox é global: o mesmo messageId em outra chamada
++# também é detectado.
+ #
+-# Configuração: DYNAMODB_CALLS_TABLE, AWS_REGION e, no MiniStack, DYNAMODB_ENDPOINT.
++# Configuração: DYNAMODB_CALLS_TABLE, DYNAMODB_INBOX_TABLE, AWS_REGION e, no MiniStack, DYNAMODB_ENDPOINT.
+ class CallRepository
+   class Conflict < StandardError; end
+ 
+   LIST_FIELDS = Call::FIELDS.map(&:to_s).freeze
+   CLIENT_LOCK = Mutex.new
++  MAX_ATTEMPTS = 5
+ 
+   def self.table_name
+     ENV.fetch("DYNAMODB_CALLS_TABLE", "chamadas")
+   end
+ 
++  def self.inbox_table_name
++    ENV.fetch("DYNAMODB_INBOX_TABLE", "auditoria-mensagens")
++  end
++
+   def self.client_options
+     options = { region: ENV.fetch("AWS_REGION", "us-east-1"), http_open_timeout: 2, http_read_timeout: 10, retry_limit: 2 }
+     endpoint = ENV["DYNAMODB_ENDPOINT"]
+@@ -40,28 +49,46 @@ class CallRepository
+     end
+   end
+ 
+-  attr_reader :client, :table_name
++  attr_reader :client, :table_name, :inbox_table_name
+ 
+-  def initialize(client: nil, table_name: nil)
++  def initialize(client: nil, table_name: nil, inbox_table_name: nil)
+     @client = client || self.class.client
+     @table_name = table_name || self.class.table_name
++    @inbox_table_name = inbox_table_name || self.class.inbox_table_name
+   end
+ 
+   def upsert(call, call_fingerprint:, message_id:, envelope_fingerprint:)
+-    write_call(call, call_fingerprint)
+-    old = client.update_item(table_name: table_name, key: { "call_id" => call.call_id },
+-      update_expression: "SET #messages.#mid = :efp",
+-      condition_expression: "attribute_not_exists(#messages.#mid) OR #messages.#mid = :efp",
+-      expression_attribute_names: { "#messages" => "messages", "#mid" => message_id },
+-      expression_attribute_values: { ":efp" => envelope_fingerprint },
+-      return_values: "ALL_OLD").attributes
+-    old&.dig("messages", message_id) ? :duplicate : :processed
+-  rescue Aws::DynamoDB::Errors::ConditionalCheckFailedException
+-    raise Conflict, "messageId already used with different content"
++    attempt = 0
++    begin
++      attempt += 1
++      now = Call.timestamp(Time.now)
++      client.transact_write_items(transact_items: [
++        { put: { table_name: inbox_table_name,
++                 item: { "message_id" => message_id, "call_id" => call.call_id,
++                         "envelope_fingerprint" => envelope_fingerprint, "processed_at" => now },
++                 condition_expression: "attribute_not_exists(message_id)" } },
++        { update: call_update(call, call_fingerprint, message_id, now) },
++      ])
++      :processed
++    rescue Aws::DynamoDB::Errors::TransactionCanceledException => e
++      outcome = cancelled_outcome(e, call, call_fingerprint, message_id, envelope_fingerprint)
++      return outcome unless outcome == :retry
++      raise if attempt >= MAX_ATTEMPTS
++
++      sleep(rand * 0.05 * attempt) # outra réplica mexendo no mesmo item ao mesmo tempo: tenta de novo
++      retry
++    end
++  end
++
++  # Usado pelos testes e pela inspeção: os messageIds que produziram o efeito desta chamada.
++  def message_ids(call_id)
++    item = client.get_item(table_name: table_name, key: { "call_id" => call_id }, consistent_read: true,
++      projection_expression: "message_ids").item
++    item ? item.fetch("message_ids", Set.new).to_a.sort : []
+   end
+ 
+   def find(call_id)
+-    return nil if call_id.to_s.empty? || call_id.to_s.bytesize > 1024
++    return nil if call_id.to_s.empty? || call_id.to_s.bytesize > CallCompletedProcessor::MAX_CALL_ID_BYTES
+ 
+     names = {}
+     item = client.get_item(table_name: table_name, key: { "call_id" => call_id },
+@@ -109,25 +136,39 @@ class CallRepository
+ 
+   private
+ 
+-  def write_call(call, call_fingerprint)
+-    now = Call.timestamp(Time.now)
++  def call_update(call, call_fingerprint, message_id, now)
+     names = {}
+-    values = { ":now" => now, ":empty" => {}, ":cfp" => call_fingerprint }
++    values = { ":now" => now, ":cfp" => call_fingerprint, ":mid" => Set[message_id] }
+     fields = call.to_item.except("call_id").merge("call_fingerprint" => call_fingerprint, "updated_at" => now)
+     sets = fields.each_with_index.map do |(attribute, value), index|
+       values[":v#{index}"] = value
+       "#{name_ref(names, attribute)} = :v#{index}"
+     end
+     created = name_ref(names, "created_at")
+-    messages = name_ref(names, "messages")
+-    sets << "#{created} = if_not_exists(#{created}, :now)" << "#{messages} = if_not_exists(#{messages}, :empty)"
++    sets << "#{created} = if_not_exists(#{created}, :now)"
+     condition = "attribute_not_exists(#{name_ref(names, 'call_id')}) OR #{name_ref(names, 'call_fingerprint')} = :cfp"
++    { table_name: table_name, key: { "call_id" => call.call_id },
++      update_expression: "SET #{sets.join(', ')} ADD #{name_ref(names, 'message_ids')} :mid",
++      condition_expression: condition, expression_attribute_names: names, expression_attribute_values: values }
++  end
++
++  # Transação cancelada: decide pelo estado gravado (leitura forte), não pela ordem dos motivos.
++  def cancelled_outcome(error, call, call_fingerprint, message_id, envelope_fingerprint)
++    codes = Array(error.respond_to?(:cancellation_reasons) ? error.cancellation_reasons : nil).map { |r| r.respond_to?(:code) ? r.code : r[:code] }
++    return :retry if codes.include?("TransactionConflict")
++
++    processed = client.get_item(table_name: inbox_table_name, key: { "message_id" => message_id },
++      consistent_read: true).item
++    if processed
++      return :duplicate if processed["envelope_fingerprint"] == envelope_fingerprint
++
++      raise Conflict, "messageId already used with different content"
++    end
++    stored = client.get_item(table_name: table_name, key: { "call_id" => call.call_id }, consistent_read: true,
++      projection_expression: "call_fingerprint").item
++    raise Conflict, "callId already used with different content" if stored && stored["call_fingerprint"] != call_fingerprint
+ 
+-    client.update_item(table_name: table_name, key: { "call_id" => call.call_id },
+-      update_expression: "SET #{sets.join(', ')}", condition_expression: condition,
+-      expression_attribute_names: names, expression_attribute_values: values)
+-  rescue Aws::DynamoDB::Errors::ConditionalCheckFailedException
+-    raise Conflict, "callId already used with different content"
++    :retry
+   end
+ 
+   # Todo atributo vai por placeholder (#a0, #a1...): status, caller etc. são palavras reservadas no DynamoDB.
+diff --git a/app/services/sqs_consumer.rb b/app/services/sqs_consumer.rb
+index c066bb3..3262b9a 100644
+--- a/app/services/sqs_consumer.rb
++++ b/app/services/sqs_consumer.rb
+@@ -44,22 +44,40 @@ class SqsConsumer
+   end
+ 
+   def process(message)
+-    result = @processor.call(message.body)
++    body = self.class.unwrap(message.body)
++    result = @processor.call(body)
+     if @demo_delay.positive?
+-      @logger.warn("DEMO: efeito aplicado (call_id=#{call_id_of(message)} result=#{result}); " \
++      @logger.warn("DEMO: efeito aplicado (call_id=#{call_id_of(body)} result=#{result}); " \
+         "confirmando a mensagem em #{@demo_delay}s (DEMO_DELAY_SECONDS)")
+       sleep @demo_delay
+     end
+     @client.delete_message(queue_url: @queue_url, receipt_handle: message.receipt_handle)
+-    @logger.info("SQS message processed: sqs_id=#{message.message_id} call_id=#{call_id_of(message)} result=#{result}")
++    @logger.info("SQS message processed: sqs_id=#{message.message_id} message_id=#{message_id_of(body)} " \
++      "call_id=#{call_id_of(body)} result=#{result}")
+   rescue StandardError => e
+-    @logger.error("SQS message failed: sqs_id=#{message.message_id} call_id=#{call_id_of(message)} error=#{e.class}")
++    @logger.error("SQS message failed: sqs_id=#{message.message_id} message_id=#{message_id_of(body)} " \
++      "call_id=#{call_id_of(body)} error=#{e.class} detail=#{e.message.to_s[0, 200].inspect}")
++  end
++
++  # Com o fanout pelo SNS a assinatura usa raw delivery (o corpo é o envelope). Se vier embrulhado mesmo assim
++  # (assinatura sem raw delivery), usa o "Message" da notificação.
++  def self.unwrap(body)
++    data = JSON.parse(body)
++    data.is_a?(Hash) && data["Type"] == "Notification" && data["Message"].is_a?(String) ? data["Message"] : body
++  rescue StandardError
++    body
+   end
+ 
+   private
+ 
+-  def call_id_of(message)
+-    JSON.parse(message.body).dig("payload", "callId") || "-"
++  def call_id_of(body)
++    JSON.parse(body.to_s).dig("payload", "callId") || "-"
++  rescue StandardError
++    "-"
++  end
++
++  def message_id_of(body)
++    JSON.parse(body.to_s)["messageId"] || "-"
+   rescue StandardError
+     "-"
+   end
+diff --git a/compose.yaml b/compose.yaml
+index 52b9504..5650ef0 100644
+--- a/compose.yaml
++++ b/compose.yaml
+@@ -20,6 +20,7 @@ services:
+       SQS_VISIBILITY_TIMEOUT: ${SQS_VISIBILITY_TIMEOUT:-120}
+       DYNAMODB_ENDPOINT: http://ministack:4566
+       DYNAMODB_CALLS_TABLE: ${DYNAMODB_CALLS_TABLE:-chamadas}
++      DYNAMODB_INBOX_TABLE: ${DYNAMODB_INBOX_TABLE:-auditoria-mensagens}
+       AWS_REGION: ${AWS_REGION:-us-east-1}
+       AWS_ACCESS_KEY_ID: test
+       AWS_SECRET_ACCESS_KEY: test
+diff --git a/contracts/README.md b/contracts/README.md
+index bc80f40..55c1dea 100644
+--- a/contracts/README.md
++++ b/contracts/README.md
+@@ -5,3 +5,16 @@ O corpo da mensagem contém diretamente o envelope descrito em [call.completed.v
+ `messageId` identifica a mensagem do contrato e deve ser preservado em republicações; não é o ID do SQS ou SNS. `correlationId` identifica a correlação. `callId` identifica a chamada. Os horários são ISO 8601 com fuso explícito e serão persistidos em UTC. `occurredAt` deve ser igual ou posterior a `endedAt`; `startedAt` deve ser igual ou anterior a `endedAt` e, quando presente, `answeredAt` deve estar entre ambos. Essas comparações entre campos não são expressas pelo JSON Schema e devem ser verificadas pelo consumidor.
+ 
+ A duração é expressa em segundos de conversa, a partir do atendimento. Nesta proposta inicial, `answered` exige `answeredAt`; `missed` e `rejected` omitem esse campo e têm duração zero. A semântica exata e o arredondamento da duração dependem de confirmação com a central, por isso o banco não exige igualdade entre duração e diferença dos horários. Campos opcionais são omitidos, não enviados como `null`. O processamento simulado valida o envelope e as regras temporais antes de gravar os dados.
++
++`callId` tem no máximo 1024 bytes (IDs da Central são ASCII, `call-AAAAMMDD-<uuid>`): é o mesmo limite da consulta `GET /api/v1/calls/{call_id}`, então tudo o que a Auditoria aceita pode ser lido depois.
++
++## Quem publica e quem consome
++
++A Central publica cada evento **uma vez** (outbox) no tópico SNS `chamadas-encerradas`. Cada serviço interessado tem a sua fila assinante, com *raw delivery* (o corpo da mensagem SQS é o envelope, sem o embrulho do SNS) e a sua DLQ:
++
++| Fila | Consumidor | Efeito | Idempotência (R1) |
++|---|---|---|---|
++| `chamadas-encerradas` | Auditoria (Ruby) | item na tabela `chamadas` | inbox `auditoria-mensagens` na mesma `TransactWriteItems` do item |
++| `ramal-chamadas-encerradas` | Ramal (Java) | libera a sessão da chamada (se ainda aberta) e soma estatísticas por ramal | tabela `processed_events` na mesma transação do Postgres |
++
++A entrega é *at-least-once* e sem ordem garantida (SQS Standard): os dois consumidores deduplicam pelo `messageId` e aplicam efeitos que não dependem da ordem. Um `messageId` repetido com outro conteúdo (ou outra chamada) é conflito e vai para a DLQ.
+diff --git a/contracts/call.completed.v1.schema.json b/contracts/call.completed.v1.schema.json
+index dec6ad6..0baf89c 100644
+--- a/contracts/call.completed.v1.schema.json
++++ b/contracts/call.completed.v1.schema.json
+@@ -16,7 +16,7 @@
+       "additionalProperties": false,
+       "required": ["callId", "caller", "callee", "startedAt", "endedAt", "durationSeconds", "status"],
+       "properties": {
+-        "callId": { "$ref": "#/$defs/nonblank" },
++        "callId": { "allOf": [{ "$ref": "#/$defs/nonblank" }, { "maxLength": 1024 }], "$comment": "mesmo limite da consulta GET /api/v1/calls/{call_id} (bytes; IDs da Central são ASCII)" },
+         "caller": { "$ref": "#/$defs/nonblank" },
+         "callee": { "$ref": "#/$defs/nonblank" },
+         "startedAt": { "$ref": "#/$defs/timestamp" },
+diff --git a/scripts/distributed_demo.rb b/scripts/distributed_demo.rb
+index 66e1a4d..cffd09f 100644
+--- a/scripts/distributed_demo.rb
++++ b/scripts/distributed_demo.rb
+@@ -26,7 +26,7 @@ wait_for = lambda do |&block|
+   Timeout.timeout(45) { loop { result = block.call; break result if result; sleep 0.2 } }
+ end
+ item = ->(event) { repository.client.get_item(table_name: repository.table_name, key: { "call_id" => JSON.parse(event)["payload"]["callId"] }).item }
+-messages_of = ->(event) { item.call(event)&.fetch("messages", {})&.keys || [] }
++messages_of = ->(event) { item.call(event)&.fetch("message_ids", [])&.to_a || [] }
+ one_call_one_message = ->(event) { item.call(event) && messages_of.call(event) == [JSON.parse(event)["messageId"]] }
+ 
+ begin
+diff --git a/scripts/local_dynamodb.rb b/scripts/local_dynamodb.rb
+index f5399c8..1998ed1 100644
+--- a/scripts/local_dynamodb.rb
++++ b/scripts/local_dynamodb.rb
+@@ -3,24 +3,27 @@ require_relative "local_sqs_support"
+ # Tabela das chamadas no MiniStack (no ECS quem cria é o Terraform).
+ client = LocalDynamoDB.client
+ name = ENV.fetch("DYNAMODB_CALLS_TABLE", "chamadas")
+-abort "Invalid table name" unless /\A[a-zA-Z0-9_.-]{3,255}\z/.match?(name)
++inbox = ENV.fetch("DYNAMODB_INBOX_TABLE", "auditoria-mensagens")
++[name, inbox].each { |table| abort "Invalid table name" unless /\A[a-zA-Z0-9_.-]{3,255}\z/.match?(table) }
+ 
+ case ARGV.fetch(0, "")
+ when "setup"
+-  begin
+-    client.create_table(table_name: name, billing_mode: "PAY_PER_REQUEST",
+-      attribute_definitions: [{ attribute_name: "call_id", attribute_type: "S" }],
+-      key_schema: [{ attribute_name: "call_id", key_type: "HASH" }])
+-  rescue Aws::DynamoDB::Errors::ResourceInUseException
++  { name => "call_id", inbox => "message_id" }.each do |table, key|
++    begin
++      client.create_table(table_name: table, billing_mode: "PAY_PER_REQUEST",
++        attribute_definitions: [{ attribute_name: key, attribute_type: "S" }],
++        key_schema: [{ attribute_name: key, key_type: "HASH" }])
++    rescue Aws::DynamoDB::Errors::ResourceInUseException
++    end
++    client.wait_until(:table_exists, table_name: table) { |w| w.delay = 0.5 }
++    puts "Local table ready: #{table}"
+   end
+-  client.wait_until(:table_exists, table_name: name) { |w| w.delay = 0.5 }
+-  puts "Local table ready: #{name}"
+ when "show"
+   call_id = ARGV.fetch(1)
+   item = client.get_item(table_name: name, key: { "call_id" => call_id }).item
+   abort "Call #{call_id} not found" unless item
+-  plain = item.except("messages").transform_values { |v| v.is_a?(BigDecimal) && v.frac.zero? ? v.to_i : v }
+-  puts JSON.pretty_generate(plain.merge("messages" => item.fetch("messages", {}).keys))
++  plain = item.except("message_ids").transform_values { |v| v.is_a?(BigDecimal) && v.frac.zero? ? v.to_i : v }
++  puts JSON.pretty_generate(plain.merge("message_ids" => item.fetch("message_ids", []).to_a.sort))
+ else
+   abort "Usage: ruby scripts/local_dynamodb.rb setup|show CALL_ID"
+ end
+diff --git a/spec/services/call_completed_processor_spec.rb b/spec/services/call_completed_processor_spec.rb
+index a72e9c3..3a7bd16 100644
+--- a/spec/services/call_completed_processor_spec.rb
++++ b/spec/services/call_completed_processor_spec.rb
+@@ -11,7 +11,8 @@ RSpec.describe CallCompletedProcessor do
+     reordered["occurredAt"] = "2026-11-20T11:35:00-03:00"
+     expect(described_class.call(reordered)).to eq(:duplicate)
+     expect(DynamoTestTable.count).to eq(1)
+-    expect(DynamoTestTable.messages(call_id).keys).to eq([message["messageId"]])
++    expect(DynamoTestTable.messages(call_id)).to eq([message["messageId"]])
++    expect(DynamoTestTable.inbox_items.size).to eq(1)
+     stored = CallRepository.new.find(call_id)
+     expect([stored.caller, stored.callee, stored.status, stored.duration_seconds]).to eq(%w[1001 1002 answered] + [285])
+     expect(stored.answered_at).to eq(Time.utc(2026, 11, 20, 14, 30, 15))
+@@ -58,28 +59,56 @@ RSpec.describe CallCompletedProcessor do
+     expect(DynamoTestTable.count).to eq(0)
+   end
+ 
+-  it "completes on redelivery when the process fails between the two upsert steps" do
++  it "is atomic (R1): a failed write leaves neither the effect nor the message ID, and redelivery completes" do
+     client = CallRepository.build_client
+-    writes = 0
+-    allow(client).to receive(:update_item).and_wrap_original do |original, **args|
+-      writes += 1
+-      raise Aws::DynamoDB::Errors::InternalServerError.new(nil, "simulated failure") if writes == 2
++    calls = 0
++    allow(client).to receive(:transact_write_items).and_wrap_original do |original, **args|
++      calls += 1
++      raise Aws::DynamoDB::Errors::InternalServerError.new(nil, "simulated failure") if calls == 1
+       original.call(**args)
+     end
+     repository = CallRepository.new(client: client)
+     expect { described_class.call(message, repository: repository) }.to raise_error(Aws::DynamoDB::Errors::InternalServerError)
+-    expect(DynamoTestTable.count).to eq(1)
+-    expect(DynamoTestTable.messages(call_id)).to be_empty
++    expect(DynamoTestTable.count).to eq(0)
++    expect(DynamoTestTable.inbox_items).to be_empty
+ 
+     expect(described_class.call(message, repository: repository)).to eq(:processed)
+     expect(DynamoTestTable.count).to eq(1)
+     expect(DynamoTestTable.messages(call_id).size).to eq(1)
++    expect(DynamoTestTable.inbox_items.size).to eq(1)
++  end
++
++  it "detects a message ID reused for another call (the inbox is global, not per call)" do
++    described_class.call(message)
++    other = message.deep_dup
++    other["payload"]["callId"] = "call-outra"
++    expect { described_class.call(other) }.to raise_error(described_class::Conflict)
++    expect(CallRepository.new.find("call-outra")).to be_nil
++    expect(DynamoTestTable.count).to eq(1)
++  end
++
++  it "does not touch the stored item (not even updated_at) on a duplicate" do
++    described_class.call(message)
++    before = DynamoTestTable.client.get_item(table_name: DynamoTestTable.name, key: { "call_id" => call_id }, consistent_read: true).item
++    sleep 0.01
++    expect(described_class.call(message)).to eq(:duplicate)
++    after = DynamoTestTable.client.get_item(table_name: DynamoTestTable.name, key: { "call_id" => call_id }, consistent_read: true).item
++    expect(after).to eq(before)
++  end
++
++  it "rejects a callId longer than the query API accepts (1024 bytes)" do
++    message["payload"]["callId"] = "c" * 1025
++    expect { described_class.call(message) }.to raise_error(described_class::InvalidMessage, /callId/)
++    message["payload"]["callId"] = "c" * 1024
++    expect(described_class.call(message)).to eq(:processed)
++    expect(CallRepository.new.find("c" * 1024)).not_to be_nil
+   end
+ 
+   it "leaves the item untouched when DynamoDB is unreachable" do
+     unreachable = CallRepository.new(client: CallRepository.build_client(endpoint: "http://127.0.0.1:1", retry_limit: 0))
+     expect { described_class.call(message, repository: unreachable) }.to raise_error(Seahorse::Client::NetworkingError)
+     expect(DynamoTestTable.count).to eq(0)
++    expect(DynamoTestTable.inbox_items).to be_empty
+   end
+ end
+ 
+@@ -103,5 +132,6 @@ RSpec.describe "concurrent call processing" do
+     expect(results.count(:duplicate)).to eq(1)
+     expect(DynamoTestTable.count).to eq(1)
+     expect(DynamoTestTable.messages(base["payload"]["callId"]).size).to eq(3)
++    expect(DynamoTestTable.inbox_items.size).to eq(3)
+   end
+ end
+diff --git a/spec/services/sqs_consumer_spec.rb b/spec/services/sqs_consumer_spec.rb
+index 474a3a9..a450ec2 100644
+--- a/spec/services/sqs_consumer_spec.rb
++++ b/spec/services/sqs_consumer_spec.rb
+@@ -53,4 +53,13 @@ RSpec.describe SqsConsumer do
+     expect(DynamoTestTable.count).to eq(1)
+     expect(client.api_requests.map { |r| r[:operation_name] }).to eq([:delete_message])
+   end
++
++  it "accepts the envelope wrapped in an SNS notification (subscription without raw delivery)" do
++    wrapped = JSON.generate("Type" => "Notification", "MessageId" => "sns-1", "TopicArn" => "arn:aws:sns:us-east-1:000000000000:t",
++      "Message" => body)
++    message.body = wrapped
++    consumer.process(message)
++    expect(DynamoTestTable.count).to eq(1)
++    expect(client.api_requests.map { |r| r[:operation_name] }).to eq([:delete_message])
++  end
+ end
+diff --git a/spec/support/dynamodb.rb b/spec/support/dynamodb.rb
+index df41549..e49f6ab 100644
+--- a/spec/support/dynamodb.rb
++++ b/spec/support/dynamodb.rb
+@@ -14,6 +14,7 @@ module DynamoTestTable
+   ENV["AWS_SECRET_ACCESS_KEY"] ||= "test"
+   ENV["AWS_REGION"] ||= "us-east-1"
+   ENV["DYNAMODB_CALLS_TABLE"] = "chamadas-test-#{SecureRandom.hex(6)}"
++  ENV["DYNAMODB_INBOX_TABLE"] = "mensagens-test-#{SecureRandom.hex(6)}"
+ 
+   def self.client
+     CallRepository.client
+@@ -23,9 +24,13 @@ module DynamoTestTable
+     ENV.fetch("DYNAMODB_CALLS_TABLE")
+   end
+ 
+-  def self.items
++  def self.inbox
++    ENV.fetch("DYNAMODB_INBOX_TABLE")
++  end
++
++  def self.items(table = name)
+     result = []
+-    params = { table_name: name }
++    params = { table_name: table }
+     loop do
+       page = client.scan(params)
+       result.concat(page.items)
+@@ -40,12 +45,19 @@ module DynamoTestTable
+     items.size
+   end
+ 
++  # messageIds que produziram o efeito no item da chamada (conjunto message_ids)
+   def self.messages(call_id)
+-    client.get_item(table_name: name, key: { "call_id" => call_id }).item&.fetch("messages", {}) || {}
++    CallRepository.new.message_ids(call_id)
++  end
++
++  # Itens do inbox (uma linha por messageId processado)
++  def self.inbox_items
++    items(inbox)
+   end
+ 
+   def self.clear
+     items.each { |item| client.delete_item(table_name: name, key: { "call_id" => item["call_id"] }) }
++    inbox_items.each { |item| client.delete_item(table_name: inbox, key: { "message_id" => item["message_id"] }) }
+   end
+ 
+   def self.install
+@@ -55,9 +67,16 @@ module DynamoTestTable
+           attribute_definitions: [{ attribute_name: "call_id", attribute_type: "S" }],
+           key_schema: [{ attribute_name: "call_id", key_type: "HASH" }])
+         DynamoTestTable.client.wait_until(:table_exists, table_name: DynamoTestTable.name) { |w| w.delay = 0.2 }
++        DynamoTestTable.client.create_table(table_name: DynamoTestTable.inbox, billing_mode: "PAY_PER_REQUEST",
++          attribute_definitions: [{ attribute_name: "message_id", attribute_type: "S" }],
++          key_schema: [{ attribute_name: "message_id", key_type: "HASH" }])
++        DynamoTestTable.client.wait_until(:table_exists, table_name: DynamoTestTable.inbox) { |w| w.delay = 0.2 }
+       end
+       config.before { DynamoTestTable.clear }
+-      config.after(:suite) { DynamoTestTable.client.delete_table(table_name: DynamoTestTable.name) }
++      config.after(:suite) do
++        DynamoTestTable.client.delete_table(table_name: DynamoTestTable.name)
++        DynamoTestTable.client.delete_table(table_name: DynamoTestTable.inbox)
++      end
+     end
+   end
+ end

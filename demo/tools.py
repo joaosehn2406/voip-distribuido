@@ -216,6 +216,19 @@ def cmd_ramal_ensure(a):
     ramal_ensure(numbers(a.numbers))
 
 
+def cmd_ramal_stats(a):
+    """Estatísticas por ramal (montadas só pelos eventos call.completed que o Ramal consumiu)."""
+    path = f"/extensions/{a.number}/stats" if a.number else "/stats/extensions"
+    code, r = http("GET", f"{RAMAL}{path}")
+    out(r if code == 200 else {"http": code, "erro": r})
+
+
+def cmd_ramal_events(a):
+    """Últimos messageIds que o Ramal processou (inbox)."""
+    code, r = http("GET", f"{RAMAL}/stats/events")
+    out(r if code == 200 else {"http": code, "erro": r})
+
+
 def cmd_health(a):
     code, _ = http("GET", a.url, timeout=3)
     sys.exit(0 if code == 200 else 1)
@@ -312,6 +325,8 @@ def main():
     s = sub.add_parser("ramal-sessions"); s.add_argument("--status", default="open"); s.set_defaults(f=cmd_ramal_sessions)
     s = sub.add_parser("ramal-session"); s.add_argument("ids", nargs="+"); s.set_defaults(f=cmd_ramal_session)
     s = sub.add_parser("ramal-ensure"); s.add_argument("numbers"); s.set_defaults(f=cmd_ramal_ensure)
+    s = sub.add_parser("ramal-stats"); s.add_argument("number", nargs="?"); s.set_defaults(f=cmd_ramal_stats)
+    s = sub.add_parser("ramal-events"); s.set_defaults(f=cmd_ramal_events)
     s = sub.add_parser("health"); s.add_argument("url"); s.set_defaults(f=cmd_health)
     s = sub.add_parser("nodes"); s.set_defaults(f=cmd_nodes)
     s = sub.add_parser("node-stats"); s.add_argument("node"); s.set_defaults(f=cmd_node_stats)

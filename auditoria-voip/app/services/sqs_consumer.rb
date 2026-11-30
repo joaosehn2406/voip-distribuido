@@ -44,22 +44,40 @@ class SqsConsumer
   end
 
   def process(message)
-    result = @processor.call(message.body)
+    body = self.class.unwrap(message.body)
+    result = @processor.call(body)
     if @demo_delay.positive?
-      @logger.warn("DEMO: efeito aplicado (call_id=#{call_id_of(message)} result=#{result}); " \
+      @logger.warn("DEMO: efeito aplicado (call_id=#{call_id_of(body)} result=#{result}); " \
         "confirmando a mensagem em #{@demo_delay}s (DEMO_DELAY_SECONDS)")
       sleep @demo_delay
     end
     @client.delete_message(queue_url: @queue_url, receipt_handle: message.receipt_handle)
-    @logger.info("SQS message processed: sqs_id=#{message.message_id} call_id=#{call_id_of(message)} result=#{result}")
+    @logger.info("SQS message processed: sqs_id=#{message.message_id} message_id=#{message_id_of(body)} " \
+      "call_id=#{call_id_of(body)} result=#{result}")
   rescue StandardError => e
-    @logger.error("SQS message failed: sqs_id=#{message.message_id} call_id=#{call_id_of(message)} error=#{e.class}")
+    @logger.error("SQS message failed: sqs_id=#{message.message_id} message_id=#{message_id_of(body)} " \
+      "call_id=#{call_id_of(body)} error=#{e.class} detail=#{e.message.to_s[0, 200].inspect}")
+  end
+
+  # Com o fanout pelo SNS a assinatura usa raw delivery (o corpo é o envelope). Se vier embrulhado mesmo assim
+  # (assinatura sem raw delivery), usa o "Message" da notificação.
+  def self.unwrap(body)
+    data = JSON.parse(body)
+    data.is_a?(Hash) && data["Type"] == "Notification" && data["Message"].is_a?(String) ? data["Message"] : body
+  rescue StandardError
+    body
   end
 
   private
 
-  def call_id_of(message)
-    JSON.parse(message.body).dig("payload", "callId") || "-"
+  def call_id_of(body)
+    JSON.parse(body.to_s).dig("payload", "callId") || "-"
+  rescue StandardError
+    "-"
+  end
+
+  def message_id_of(body)
+    JSON.parse(body.to_s)["messageId"] || "-"
   rescue StandardError
     "-"
   end

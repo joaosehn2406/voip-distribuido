@@ -1,0 +1,53 @@
+services:
+  ministack:
+    image: ministackorg/ministack:1.5.43
+    ports:
+      - "127.0.0.1:4566:4566"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:4566/_ministack/health')"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  # Cria a fila (+ DLQ) e a tabela DynamoDB das chamadas no MiniStack
+  aws-setup:
+    build: .
+    command: ["sh", "-c", "bundle exec ruby scripts/local_sqs.rb setup && bundle exec ruby scripts/local_dynamodb.rb setup"]
+    environment: &aws_environment
+      SQS_ENDPOINT: http://ministack:4566
+      SQS_QUEUE_NAME: ${SQS_QUEUE_NAME:-chamadas-encerradas}
+      SQS_MAX_RECEIVE_COUNT: ${SQS_MAX_RECEIVE_COUNT:-5}
+      SQS_VISIBILITY_TIMEOUT: ${SQS_VISIBILITY_TIMEOUT:-120}
+      DYNAMODB_ENDPOINT: http://ministack:4566
+      DYNAMODB_CALLS_TABLE: ${DYNAMODB_CALLS_TABLE:-chamadas}
+      DYNAMODB_INBOX_TABLE: ${DYNAMODB_INBOX_TABLE:-auditoria-mensagens}
+      AWS_REGION: ${AWS_REGION:-us-east-1}
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+    depends_on:
+      ministack:
+        condition: service_healthy
+
+  api:
+    build: .
+    environment:
+      <<: *aws_environment
+      RAILS_ENV: development
+      RAILS_MAX_THREADS: ${RAILS_MAX_THREADS:-5}
+    ports:
+      - "3000:3000"
+    depends_on:
+      aws-setup:
+        condition: service_completed_successfully
+
+  consumer:
+    build: .
+    command: ["bundle", "exec", "rails", "runner", "bin/consume_sqs.rb"]
+    environment:
+      <<: *aws_environment
+      RAILS_ENV: development
+      SQS_QUEUE_URL: http://ministack:4566/000000000000/${SQS_QUEUE_NAME:-chamadas-encerradas}
+    depends_on:
+      aws-setup:
+        condition: service_completed_successfully
+    stop_grace_period: 40s

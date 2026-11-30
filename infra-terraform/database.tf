@@ -43,7 +43,7 @@ resource "aws_db_instance" "main" {
   db_subnet_group_name   = aws_db_subnet_group.this.name
   vpc_security_group_ids = [aws_security_group.db.id]
   publicly_accessible    = false
-  multi_az               = false
+  multi_az               = var.db_multi_az # réplica síncrona na outra AZ (subnet group nas 2 AZs)
 
   backup_retention_period   = var.use_ministack ? 0 : 7
   deletion_protection       = !var.use_ministack

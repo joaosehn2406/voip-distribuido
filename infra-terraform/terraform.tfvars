@@ -7,10 +7,25 @@ vpc_cidr           = "10.20.0.0/16"
 az_count           = 2
 enable_nat_gateway = true
 
-# Fila das chamadas encerradas: Central (produtor) -> Auditoria (consumidor)
+# Evento call.completed: a Central publica UMA vez no tópico SNS e cada interessado tem a sua fila:
+#   chamadas-encerradas (Auditoria) e ramal-chamadas-encerradas (Ramal), cada uma com a sua DLQ
+events_topic_name         = "chamadas-encerradas"
 events_queue_name         = "chamadas-encerradas"
 events_visibility_timeout = 120
 events_max_receive_count  = 5
+
+# Multi-AZ: subnets pública e privada em cada AZ, um NAT por AZ, RDS com réplica na outra AZ,
+# um nó de mídia por AZ e 2 réplicas dos serviços HTTP sem estado (central, auditoria)
+nat_gateway_per_az = true
+db_multi_az        = true
+
+# Ramal sobe pela demanda: 1 réplica por conversa em andamento, de 1 a 3 (a Central decide)
+ramal_scaling = {
+  min              = 1
+  max              = 3
+  calls_per_task   = 1
+  scale_in_seconds = 60
+}
 
 # NLB público para os ramais (só na AWS real; deixe false no MiniStack)
 enable_sip_nlb    = false
@@ -26,8 +41,10 @@ databases = {
   ramal   = { db_name = "ramal", username = "ramal" }
 }
 
-# DynamoDB (MiniStack): chamadas (upsert da Auditoria) e media-nodes (heartbeat dos nós de mídia)
+# DynamoDB (MiniStack): chamadas (upsert da Auditoria), auditoria-mensagens (inbox da Auditoria)
+# e media-nodes (heartbeat dos nós de mídia)
 calls_table_name       = "chamadas"
+inbox_table_name       = "auditoria-mensagens"
 media_nodes_table_name = "media-nodes"
 
 # Nós de mídia: relays RTP persistentes. Cada um publica heartbeat a cada 5 s em media-nodes;
@@ -58,17 +75,19 @@ services = {
   # Mesma imagem em dois serviços, igual ao docker-compose dela.
   ############################################################
 
-  # HTTP + workers (CallWorker, OutboxPublisher). Pode escalar (R4/F8): desired_count = 3.
+  # HTTP + workers (CallWorker, OutboxPublisher). Sem estado: 2 réplicas, uma por AZ.
   central = {
-    image  = "central:latest"
-    cpu    = 512
-    memory = 1024
+    image         = "central:latest"
+    cpu           = 512
+    memory        = 1024
+    desired_count = 2
 
     port_mappings = [{ container_port = 8080, protocol = "tcp" }]
     ingress_cidrs = ["10.20.0.0/16"]
 
+    # Publica o call.completed no tópico (fanout Auditoria + Ramal)
     sqs_role = "producer"
-    sqs_env  = { SQS_QUEUE_NAME = "name" }
+    sqs_env  = { SQS_QUEUE_NAME = "name", SNS_TOPIC_ARN = "topic_arn" }
 
     database     = "central"
     database_env = { DATABASE_CONNECTION_STRING = "npgsql" }
@@ -109,7 +128,7 @@ services = {
     ingress_cidrs = ["10.20.0.0/16"]
 
     sqs_role = "producer"
-    sqs_env  = { SQS_QUEUE_NAME = "name" }
+    sqs_env  = { SQS_QUEUE_NAME = "name", SNS_TOPIC_ARN = "topic_arn" }
 
     database     = "central"
     database_env = { DATABASE_CONNECTION_STRING = "npgsql" }
@@ -141,11 +160,12 @@ services = {
   # AUDITORIA (Ruby on Rails) - repositório auditoria-voip
   ############################################################
 
-  # API de consulta (/api/v1/calls) + /health, lendo a tabela chamadas do DynamoDB.
+  # API de consulta (/api/v1/calls) + /health, lendo a tabela chamadas do DynamoDB. 2 réplicas, uma por AZ.
   auditoria = {
-    image  = "auditoria:latest"
-    cpu    = 512
-    memory = 1024
+    image         = "auditoria:latest"
+    cpu           = 512
+    memory        = 1024
+    desired_count = 2
 
     port_mappings = [{ container_port = 3000, protocol = "tcp" }]
     ingress_cidrs = ["10.20.0.0/16"]
@@ -169,14 +189,16 @@ services = {
   }
 
   # Consumidor da fila chamadas-encerradas (mesma imagem, outro comando): upsert na tabela chamadas.
+  # Duas réplicas por padrão (R4): dividem a mesma fila, e a idempotência (inbox) impede efeito duplicado.
   # Sem health check no ECS de propósito: o consumidor precisa sobreviver à queda do broker
   # sem reinício (R6), e o script de saúde dele falha justamente nessa situação.
   auditoria-consumer = {
-    image      = "auditoria:latest"
-    repository = "auditoria"
-    command    = ["bundle", "exec", "rails", "runner", "bin/consume_sqs.rb"]
-    cpu        = 256
-    memory     = 512
+    image         = "auditoria:latest"
+    repository    = "auditoria"
+    command       = ["bundle", "exec", "rails", "runner", "bin/consume_sqs.rb"]
+    cpu           = 256
+    memory        = 512
+    desired_count = 2
 
     stop_timeout = 40 # termina a mensagem corrente após o SIGTERM
 
@@ -189,6 +211,7 @@ services = {
     dynamodb_role = "writer"
     dynamodb_env = {
       DYNAMODB_CALLS_TABLE = "chamadas"
+      DYNAMODB_INBOX_TABLE = "auditoria-mensagens"
       DYNAMODB_ENDPOINT    = "endpoint"
     }
     generated_secrets = ["SECRET_KEY_BASE"]
@@ -210,6 +233,15 @@ services = {
 
     port_mappings         = [{ container_port = 8080, protocol = "tcp" }]
     ingress_from_services = ["central", "central-sip"] # só a Central chama o ramal
+
+    # Também consome o call.completed (fila própria, assinante do tópico): libera a sessão da chamada
+    # se a liberação HTTP da Central se perdeu e mantém estatísticas por ramal
+    sqs_role     = "consumer"
+    events_queue = "ramal"
+    sqs_env = {
+      EVENTS_QUEUE_URL = "url"
+      SQS_ENDPOINT     = "endpoint" # só no MiniStack
+    }
 
     database = "ramal"
     database_env = {

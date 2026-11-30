@@ -40,14 +40,16 @@ locals {
     name => trimsuffix(svc.network_mode == "host" ? var.ministack_endpoint : var.ministack_internal_endpoint, "/")
   }
 
-  # Valores que services.<nome>.sqs_env pode pedir.
+  # Valores que services.<nome>.sqs_env pode pedir. name/url = a fila do assinante services.<nome>.events_queue;
+  # topic_arn = o tópico onde o produtor publica (fanout para todas as filas assinantes).
   # O MiniStack devolve a URL com o host de quem perguntou (localhost, no caso do Terraform);
   # dentro dos containers ela precisa apontar para o MiniStack como o container o enxerga.
   sqs_values = {
     for name, svc in var.services : name => {
-      name     = aws_sqs_queue.events.name
-      url      = var.use_ministack ? replace(aws_sqs_queue.events.url, "/^https?://[^/]+/", local.ministack_endpoint_for[name]) : aws_sqs_queue.events.url
-      endpoint = local.ministack_endpoint_for[name]
+      name      = aws_sqs_queue.events[svc.events_queue].name
+      url       = var.use_ministack ? replace(aws_sqs_queue.events[svc.events_queue].url, "/^https?://[^/]+/", local.ministack_endpoint_for[name]) : aws_sqs_queue.events[svc.events_queue].url
+      endpoint  = local.ministack_endpoint_for[name]
+      topic_arn = aws_sns_topic.events.arn
     }
   }
 
@@ -68,6 +70,18 @@ locals {
         : "http://${target}.${var.service_discovery_namespace}:${local.http_target_port[target]}"
       )
     }
+  }
+
+  # Escala do Ramal pela demanda (quem roda o escalador recebe isto)
+  ramal_scalers = var.ramal_scaling.enabled ? toset(var.ramal_scaling.scalers) : toset([])
+  ramal_scaler_env = {
+    RAMAL_SCALER_ENABLED          = "true"
+    RAMAL_SCALER_CLUSTER          = aws_ecs_cluster.this.name
+    RAMAL_SCALER_SERVICE          = var.ramal_scaling.service
+    RAMAL_SCALER_MIN              = tostring(var.ramal_scaling.min)
+    RAMAL_SCALER_MAX              = tostring(var.ramal_scaling.max)
+    RAMAL_SCALER_CALLS_PER_TASK   = tostring(var.ramal_scaling.calls_per_task)
+    RAMAL_SCALER_SCALE_IN_SECONDS = tostring(var.ramal_scaling.scale_in_seconds)
   }
 
   db_secret_arns = { for name, version in aws_secretsmanager_secret_version.db : name => version.secret_arn }
@@ -93,6 +107,10 @@ resource "terraform_data" "validate_services" {
     precondition {
       condition     = alltrue([for svc in values(var.services) : svc.database == null || contains(keys(var.databases), svc.database)])
       error_message = "services.<nome>.database precisa ser uma chave de var.databases."
+    }
+    precondition {
+      condition     = alltrue([for svc in values(var.services) : contains(keys(local.event_subscribers), svc.events_queue)])
+      error_message = "services.<nome>.events_queue precisa ser um assinante do tópico (auditoria ou ramal)."
     }
   }
 }
@@ -144,6 +162,7 @@ module "service" {
     { for k, field in each.value.dynamodb_env : k => local.dynamodb_values[each.key][field] if field != "endpoint" || var.use_ministack },
     { for k, target in each.value.service_url_env : k => local.service_urls[each.key][target] },
     contains(local.media_allocators, each.key) ? local.media_env : {},
+    contains(local.ramal_scalers, each.key) ? local.ramal_scaler_env : {},
     each.value.environment,
   )
 

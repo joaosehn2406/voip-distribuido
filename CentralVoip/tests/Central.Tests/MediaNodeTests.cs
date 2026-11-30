@@ -82,7 +82,8 @@ public class MediaNodeTests
                 if (req.Headers.TryGetValues("X-Request-Deadline", out var d)) Deadlines.Add(long.Parse(d.Single()));
             }
             var mode = behavior.GetValueOrDefault(host, "ok");
-            if (mode == "down") throw new HttpRequestException("Connection refused");
+            if (mode == "down") throw new HttpRequestException(HttpRequestError.ConnectionError, "Connection refused");
+            if (mode == "slow" && req.Method == HttpMethod.Put) return SlowAsync(ct);
             if (req.Method == HttpMethod.Delete) return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NoContent));
             if (mode == "full") return Task.FromResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable));
             var json = $"{{\"callId\":\"x\",\"node\":\"{host}\",\"host\":\"10.0.0.9\",\"portA\":10004,\"portB\":10006}}";
@@ -91,6 +92,13 @@ public class MediaNodeTests
                 Content = new StringContent(json, Encoding.UTF8, "application/json"),
             });
         }
+    }
+
+    // Nó que recebe o PUT mas não responde a tempo (congelado, resposta perdida)
+    private static async Task<HttpResponseMessage> SlowAsync(CancellationToken ct)
+    {
+        await Task.Delay(Timeout.Infinite, ct);
+        throw new InvalidOperationException();
     }
 
     private static MediaNodeAudioRelay Relay(FakeNodes http, params MediaNode[] nodes) =>
@@ -144,5 +152,28 @@ public class MediaNodeTests
         await Assert.ThrowsAsync<AudioUnavailableException>(() =>
             Relay(http, Fresh("media-1", 40)).AllocateAsync("call-1", _ => Task.FromResult(false), CancellationToken.None));
         Assert.Equal(["PUT media-1/sessions/call-1", "DELETE media-1/sessions/call-1"], http.Calls);
+    }
+
+    [Fact]
+    public void Heartbeat_from_the_future_does_not_keep_a_node_alive()
+    {
+        var future = new MediaNode("media-9", "h", "http://media-9:10000", 40, 40, Now.ToUnixTimeSeconds() + 3600);
+        var ranked = MediaNodeSelector.Rank([future, Node("media-1", 8)], Now, TimeSpan.FromSeconds(15));
+        Assert.Equal(["media-1"], ranked.Select(n => n.NodeId));
+    }
+
+    [Fact]
+    public async Task Ambiguous_allocation_is_cancelled_on_the_node_that_did_not_answer()
+    {
+        // media-2 recebe o PUT e não responde em 2 s: pode ter alocado. A Central vai para o media-1 e manda
+        // DELETE para o media-2, que deixa a marca lá (o PUT atrasado não reabre a sessão).
+        var http = new FakeNodes(new() { ["media-2"] = "slow" });
+        var ep = await Relay(http, Fresh("media-1", 8), Fresh("media-2", 40))
+            .AllocateAsync("call-1", _ => Task.FromResult(true), CancellationToken.None);
+
+        Assert.Equal("media-1", ep.Node);
+        for (var i = 0; i < 50 && !http.Calls.Contains("DELETE media-2/sessions/call-1"); i++) await Task.Delay(20);
+        Assert.Contains("DELETE media-2/sessions/call-1", http.Calls);
+        Assert.DoesNotContain("DELETE media-1/sessions/call-1", http.Calls);
     }
 }

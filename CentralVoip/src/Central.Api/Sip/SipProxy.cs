@@ -55,14 +55,22 @@ public sealed class SipProxy(CentralOptions opt, ISipCalls calls, ILogger<SipPro
         public IPEndPoint Target = null!;
         public string SipCallId = "";
         public SipMessage Request = null!;
+        public string? OriginKey;          // transação de quem originou o pedido (para repetir a resposta)
         public bool Suppress;
         public DateTime Created = DateTime.UtcNow;
+    }
+
+    /// <summary>Transação servidor (RFC 3261, 17.2): guarda a última resposta para repetir em retransmissões.</summary>
+    private sealed class ServerTxn
+    {
+        public DateTime Created = DateTime.UtcNow;
+        public volatile SipMessage? LastResponse;
     }
 
     private readonly ConcurrentDictionary<string, Reg> _regs = new();
     private readonly ConcurrentDictionary<string, Dialog> _dialogs = new();
     private readonly ConcurrentDictionary<string, Fwd> _fwds = new();
-    private readonly ConcurrentDictionary<string, DateTime> _seen = new();
+    private readonly ConcurrentDictionary<string, ServerTxn> _txns = new();
 
     private UdpClient? _udp;
     private CancellationTokenSource _cts = new();
@@ -119,8 +127,15 @@ public sealed class SipProxy(CentralOptions opt, ISipCalls calls, ILogger<SipPro
     {
         if (msg.Method != "ACK")
         {
-            var key = $"{msg.CallId}|{msg.Get("CSeq")}|{SipMessage.BranchOf(msg.TopVia)}";
-            if (!_seen.TryAdd(key, DateTime.UtcNow)) return; // retransmissão UDP
+            var txn = new ServerTxn();
+            var existing = _txns.GetOrAdd(TxnKey(msg), txn);
+            if (!ReferenceEquals(existing, txn))
+            {
+                // Retransmissão UDP (a nossa resposta se perdeu ou ainda não chegou): repete a última resposta
+                // da transação, sem repetir o efeito. Sem resposta ainda, a que vier vai responder.
+                if (existing.LastResponse is { } last) await SendAsync(last, from);
+                return;
+            }
         }
 
         switch (msg.Method)
@@ -158,6 +173,7 @@ public sealed class SipProxy(CentralOptions opt, ISipCalls calls, ILogger<SipPro
         if (contact is not null && contact.Trim() != "*")
             ok.Headers.Add(new("Contact", Regex.Replace(contact, @";\s*expires=\d+", "", RegexOptions.IgnoreCase) + $";expires={expires}"));
         ok.Headers.Add(new("Expires", expires.ToString()));
+        Remember(TxnKey(msg), ok);
         await SendAsync(ok, from);
     }
 
@@ -183,7 +199,14 @@ public sealed class SipProxy(CentralOptions opt, ISipCalls calls, ILogger<SipPro
         if (caller is null || callee is null || caller == callee) { await ReplyAsync(msg, from, 400, "Bad Request"); return; }
 
         await ReplyAsync(msg, from, 100, "Trying");
-        if (!TryGetReg(caller, out _)) { await ReplyAsync(msg, from, 403, "Forbidden"); return; }
+        if (!TryGetReg(caller, out var callerReg)) { await ReplyAsync(msg, from, 403, "Forbidden"); return; }
+        if (!callerReg.Ep.Address.Equals(from.Address))
+        {
+            // Quem liga como 1001 precisa estar no endereço onde o 1001 se registrou
+            log.LogWarning("INVITE como {Caller} recusado: veio de {From}, mas o registro é de {Reg}", caller, from, callerReg.Ep);
+            await ReplyAsync(msg, from, 403, "Forbidden");
+            return;
+        }
         if (!TryGetReg(callee, out var calleeReg)) { await ReplyAsync(msg, from, 404, "Not Found"); return; }
 
         var dialog = new Dialog
@@ -262,7 +285,10 @@ public sealed class SipProxy(CentralOptions opt, ISipCalls calls, ILogger<SipPro
             d.State = DState.Ringing;
             d.ForwardedInvite = fwd;
         }
-        _fwds[branch] = new Fwd { Origin = d.CallerEp, Target = d.CalleeEp, SipCallId = d.SipCallId, Request = fwd };
+        _fwds[branch] = new Fwd
+        {
+            Origin = d.CallerEp, Target = d.CalleeEp, SipCallId = d.SipCallId, Request = fwd, OriginKey = TxnKey(d.OriginalInvite),
+        };
         await SendAsync(fwd, d.CalleeEp);
         _ = RingTimeoutAsync(d, branch);
     }
@@ -289,7 +315,7 @@ public sealed class SipProxy(CentralOptions opt, ISipCalls calls, ILogger<SipPro
         log.LogInformation("Chamada {Id} não atendida (timeout)", d.DbCallId);
         await SendCancelAsync(d);
         await ReplyAsync(d.OriginalInvite, d.CallerEp, 408, "Request Timeout", toTag: NewTag());
-        if (d.DbCallId is not null) await TryAsync(() => calls.HangupAsync(d.DbCallId, CancellationToken.None));
+        if (d.DbCallId is not null) PersistInBackground(d.DbCallId, "não atendida", id => calls.HangupAsync(id, CancellationToken.None));
         Finish(d);
     }
 
@@ -298,6 +324,12 @@ public sealed class SipProxy(CentralOptions opt, ISipCalls calls, ILogger<SipPro
     private async Task OnCancelAsync(SipMessage msg, IPEndPoint from)
     {
         if (!_dialogs.TryGetValue(msg.CallId, out var d)) { await ReplyAsync(msg, from, 481, "Call/Transaction Does Not Exist"); return; }
+        if (!from.Equals(d.CallerEp))
+        {
+            log.LogWarning("CANCEL da chamada {CallId} recusado: {From} não é o chamador", msg.CallId, from);
+            await ReplyAsync(msg, from, 403, "Forbidden");
+            return;
+        }
         await ReplyAsync(msg, from, 200, "OK");
 
         DState state;
@@ -343,13 +375,25 @@ public sealed class SipProxy(CentralOptions opt, ISipCalls calls, ILogger<SipPro
         lock (d) state = d.State;
         if (isAck && state != DState.Answered) return; // ACK de resposta de erro: termina aqui
 
-        var (targetEp, targetUser) = from.Equals(d.CalleeEp) ? (d.CallerEp, d.Caller) : (d.CalleeEp, d.Callee);
+        // Só os dois lados do diálogo mexem nele: um terceiro que conhece o Call-ID não derruba a chamada (BYE)
+        // nem injeta re-INVITE/UPDATE.
+        var fromCaller = from.Equals(d.CallerEp);
+        var fromCallee = from.Equals(d.CalleeEp);
+        if (!fromCaller && !fromCallee)
+        {
+            log.LogWarning("{Method} da chamada {CallId} recusado: {From} não é participante do diálogo", msg.Method, msg.CallId, from);
+            if (!isAck) await ReplyAsync(msg, from, 403, "Forbidden");
+            return;
+        }
+
+        var (targetEp, targetUser) = fromCallee ? (d.CallerEp, d.Caller) : (d.CalleeEp, d.Callee);
         var branch = NewBranch();
         var fwd = msg.Clone();
         fwd.RequestUri = $"sip:{targetUser}@{targetEp}";
         PrepareForward(fwd, branch, recordRoute: false);
         RewriteMedia(fwd, d, targetEp); // re-INVITE (espera/retomada), UPDATE, ACK com SDP
-        if (!isAck) _fwds[branch] = new Fwd { Origin = from, Target = targetEp, SipCallId = d.SipCallId, Request = fwd };
+        if (!isAck)
+            _fwds[branch] = new Fwd { Origin = from, Target = targetEp, SipCallId = d.SipCallId, Request = fwd, OriginKey = TxnKey(msg) };
         await SendAsync(fwd, targetEp);
 
         if (msg.Method == "BYE")
@@ -357,7 +401,7 @@ public sealed class SipProxy(CentralOptions opt, ISipCalls calls, ILogger<SipPro
             bool first;
             lock (d) { first = d.State != DState.Ended; d.State = DState.Ended; }
             Finish(d);
-            if (first && d.DbCallId is not null) await TryAsync(() => calls.HangupAsync(d.DbCallId, CancellationToken.None));
+            if (first && d.DbCallId is not null) PersistInBackground(d.DbCallId, "BYE", id => calls.HangupAsync(id, CancellationToken.None));
         }
     }
 
@@ -373,7 +417,7 @@ public sealed class SipProxy(CentralOptions opt, ISipCalls calls, ILogger<SipPro
         var (_, method) = resp.CSeq;
         if (method == "CANCEL") return;
         if (method == "INVITE") { await OnInviteResponseAsync(resp, fwd); return; }
-        await SendAsync(resp, fwd.Origin);
+        await RelayAsync(resp, fwd);
     }
 
     private async Task OnInviteResponseAsync(SipMessage resp, Fwd fwd)
@@ -384,7 +428,7 @@ public sealed class SipProxy(CentralOptions opt, ISipCalls calls, ILogger<SipPro
 
         if (code < 200)
         {
-            if (!fwd.Suppress) await SendAsync(resp, fwd.Origin);
+            if (!fwd.Suppress) await RelayAsync(resp, fwd);
             return;
         }
 
@@ -392,14 +436,14 @@ public sealed class SipProxy(CentralOptions opt, ISipCalls calls, ILogger<SipPro
         {
             var first = false;
             if (d is not null) lock (d) { if (d.State == DState.Ringing) { d.State = DState.Answered; first = true; } }
-            if (!fwd.Suppress) await SendAsync(resp, fwd.Origin);
-            if (first && d!.DbCallId is not null) await TryAsync(() => calls.AnsweredAsync(d.DbCallId, CancellationToken.None));
+            if (!fwd.Suppress) await RelayAsync(resp, fwd);
+            if (first && d!.DbCallId is not null) PersistInBackground(d.DbCallId, "atendida", id => calls.AnsweredAsync(id, CancellationToken.None));
             return;
         }
 
         // Resposta final de erro: ACK ao destino (salto a salto) e repasse ao chamador.
         if (d is not null) await SendAckForErrorAsync(fwd, resp);
-        if (!fwd.Suppress) await SendAsync(resp, fwd.Origin);
+        if (!fwd.Suppress) await RelayAsync(resp, fwd);
         if (d is null) return;
 
         bool firstFinal;
@@ -407,8 +451,8 @@ public sealed class SipProxy(CentralOptions opt, ISipCalls calls, ILogger<SipPro
         Finish(d);
         if (firstFinal && d.DbCallId is not null)
         {
-            if (code == 487) await TryAsync(() => calls.HangupAsync(d.DbCallId, CancellationToken.None));     // cancelada → missed
-            else await TryAsync(() => calls.RejectedAsync(d.DbCallId, CancellationToken.None));               // recusada
+            if (code == 487) PersistInBackground(d.DbCallId, "cancelada", id => calls.HangupAsync(id, CancellationToken.None)); // → missed
+            else PersistInBackground(d.DbCallId, "recusada", id => calls.RejectedAsync(id, CancellationToken.None));
         }
     }
 
@@ -458,8 +502,26 @@ public sealed class SipProxy(CentralOptions opt, ISipCalls calls, ILogger<SipPro
     private static string NewBranch() => "z9hG4bK" + Guid.NewGuid().ToString("N")[..16];
     private static string NewTag() => Guid.NewGuid().ToString("N")[..8];
 
-    private Task ReplyAsync(SipMessage req, IPEndPoint to, int code, string reason, string? toTag = null) =>
-        SendAsync(SipMessage.CreateResponse(req, code, reason, toTag, to), to);
+    private static string TxnKey(SipMessage req) => $"{req.CallId}|{req.Get("CSeq")}|{SipMessage.BranchOf(req.TopVia)}";
+
+    private void Remember(string? key, SipMessage response)
+    {
+        if (key is not null && _txns.TryGetValue(key, out var txn)) txn.LastResponse = response;
+    }
+
+    private Task ReplyAsync(SipMessage req, IPEndPoint to, int code, string reason, string? toTag = null)
+    {
+        var resp = SipMessage.CreateResponse(req, code, reason, toTag, to);
+        if (req.Method != "ACK") Remember(TxnKey(req), resp);
+        return SendAsync(resp, to);
+    }
+
+    /// <summary>Repassa a resposta do outro lado para quem originou o pedido, guardando-a para retransmissões.</summary>
+    private Task RelayAsync(SipMessage resp, Fwd fwd)
+    {
+        Remember(fwd.OriginKey, resp);
+        return SendAsync(resp, fwd.Origin);
+    }
 
     private async Task SendAsync(SipMessage m, IPEndPoint to)
     {
@@ -474,11 +536,36 @@ public sealed class SipProxy(CentralOptions opt, ISipCalls calls, ILogger<SipPro
         }
     }
 
-    private async Task TryAsync(Func<Task> action)
+    /// <summary>
+    /// Leva ao domínio um evento de sinalização que já aconteceu (BYE, 200 OK, CANCEL...). Se o banco estiver fora,
+    /// o diálogo SIP já terminou para os ramais, então o comando não pode se perder: tenta de novo com backoff
+    /// por até ~10 min (a chamada não fica presa em in_call/busy depois que o banco volta).
+    /// </summary>
+    private void PersistInBackground(string callId, string what, Func<string, Task> action) => _ = Task.Run(async () =>
     {
-        try { await action(); }
-        catch (Exception ex) { log.LogWarning(ex, "Falha ao atualizar o estado da chamada"); }
-    }
+        var started = DateTime.UtcNow;
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                await action(callId);
+                if (attempt > 1) log.LogInformation("Chamada {CallId} ({What}) gravada na tentativa {Attempt}", callId, what, attempt);
+                return;
+            }
+            catch (Exception ex) when (!_cts.IsCancellationRequested && DateTime.UtcNow - started < TimeSpan.FromMinutes(10))
+            {
+                var wait = TimeSpan.FromSeconds(Math.Min(30, Math.Pow(2, Math.Min(attempt, 5))));
+                log.LogWarning("Falha ao gravar a chamada {CallId} ({What}): {Error}; nova tentativa em {Wait}s",
+                    callId, what, ex.Message, wait.TotalSeconds);
+                try { await Task.Delay(wait, _cts.Token); } catch (OperationCanceledException) { return; }
+            }
+            catch (Exception ex)
+            {
+                log.LogError(ex, "Desisti de gravar a chamada {CallId} ({What})", callId, what);
+                return;
+            }
+        }
+    });
 
     private async Task CleanupLoopAsync()
     {
@@ -486,9 +573,12 @@ public sealed class SipProxy(CentralOptions opt, ISipCalls calls, ILogger<SipPro
         {
             try { await Task.Delay(TimeSpan.FromSeconds(30), _cts.Token); } catch (OperationCanceledException) { return; }
             var now = DateTime.UtcNow;
-            foreach (var kv in _seen.Where(kv => now - kv.Value > TimeSpan.FromMinutes(2))) _seen.TryRemove(kv.Key, out _);
+            foreach (var kv in _txns.Where(kv => now - kv.Value.Created > TimeSpan.FromMinutes(3))) _txns.TryRemove(kv.Key, out _);
             foreach (var kv in _fwds.Where(kv => now - kv.Value.Created > TimeSpan.FromHours(2))) _fwds.TryRemove(kv.Key, out _);
-            foreach (var kv in _dialogs.Where(kv => now - kv.Value.Created > TimeSpan.FromHours(12))) _dialogs.TryRemove(kv.Key, out _);
+            // Conversa atendida não tem limite de duração: só sai daqui com o BYE de um dos lados. A limpeza pega só
+            // diálogo que nunca foi atendido e ficou esquecido (o toque já expira em RING_TIMEOUT_SECONDS).
+            foreach (var kv in _dialogs.Where(kv => kv.Value.State != DState.Answered && now - kv.Value.Created > TimeSpan.FromHours(1)))
+                _dialogs.TryRemove(kv.Key, out _);
         }
     }
 }

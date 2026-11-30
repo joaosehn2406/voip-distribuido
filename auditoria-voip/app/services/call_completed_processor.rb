@@ -11,6 +11,7 @@ class CallCompletedProcessor
   PAYLOAD_KEYS = %w[callId caller callee startedAt answeredAt endedAt durationSeconds status].freeze
   REQUIRED_PAYLOAD_KEYS = (PAYLOAD_KEYS - ["answeredAt"]).freeze
   UUID = /\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z/i
+  MAX_CALL_ID_BYTES = 1024
   TIMESTAMP = /\A\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})\z/
 
   def self.call(message, repository: nil)
@@ -41,6 +42,8 @@ class CallCompletedProcessor
     payload = @message["payload"]
     object!(payload, REQUIRED_PAYLOAD_KEYS, PAYLOAD_KEYS, "payload")
     %w[callId caller callee].each { |key| invalid!(key) unless payload[key].is_a?(String) && payload[key].match?(/\S/) }
+    # Mesmo limite da consulta GET /api/v1/calls/{call_id}: o que entra sempre pode ser lido depois
+    invalid!("callId") if payload["callId"].bytesize > MAX_CALL_ID_BYTES
     invalid!("durationSeconds") unless payload["durationSeconds"].instance_of?(Integer) && (0..2_147_483_647).cover?(payload["durationSeconds"])
     invalid!("status") unless Call::STATUSES.include?(payload["status"])
     answered = payload.key?("answeredAt")

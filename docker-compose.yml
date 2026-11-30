@@ -1,0 +1,104 @@
+# Sistema inteiro com UM comando, desta pasta (voip-distribuido/):
+#
+#   docker compose up -d                 # 1ª vez builda as 4 imagens (~5-10 min); depois ~2 min
+#   docker compose logs -f terraform     # acompanha a criação da infra e dos serviços no MiniStack
+#   LAN_IP=192.168.0.10 docker compose up -d     # modo softphones (MicroSIP/Linphone na rede)
+#   docker compose up -d --build         # depois de mudar código
+#
+# O que acontece, em ordem:
+#   1. ministack: a "AWS" local (ECS, SQS, SNS, DynamoDB, RDS...) em localhost:4566
+#   2. *-image: builda as imagens dos 4 microsserviços (o container só confirma e sai)
+#   3. terraform: cria rede, filas, tópico, tabelas, RDS, segredos e os 7 serviços ECS (idempotente:
+#      rodar de novo não duplica nada) e espera o ramal responder
+# Os serviços ECS viram containers ministack-ecs-* na rede sip-local.
+#
+# Derrubar tudo: docker compose run --rm terraform destroy -auto-approve && docker compose down -v
+
+name: voip
+
+services:
+  ministack:
+    image: ministackorg/ministack:1.5.43
+    container_name: ministack
+    ports:
+      - "4566:4566"
+    environment:
+      DOCKER_NETWORK: sip-local
+      PERSIST_STATE: "1"            # salva os recursos ao desligar normalmente (não sobrevive a kill)
+      STATE_DIR: /var/lib/ministack
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ministack-state:/var/lib/ministack
+    networks:
+      - sip-local
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:4566/_ministack/health')"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  # ---------- imagens (build) ----------
+  central-image:
+    build:
+      context: CentralVoip
+      dockerfile: src/Central.Api/Dockerfile
+    image: central:latest
+    entrypoint: ["true"]
+    restart: "no"
+
+  auditoria-image:
+    build: auditoria-voip
+    image: auditoria:latest
+    entrypoint: ["true"]
+    restart: "no"
+
+  ramal-image:
+    build: ramal-service          # roda os testes JUnit no build
+    image: ramal:latest
+    entrypoint: ["true"]
+    restart: "no"
+
+  audio-relay-image:
+    build: audio-relay
+    image: audio-relay:latest
+    entrypoint: ["true"]
+    restart: "no"
+
+  # ---------- infra + serviços (Terraform contra o MiniStack) ----------
+  # Compartilha a rede do MiniStack: "localhost:4566" aqui dentro é o MiniStack, igual ao Terraform rodando na
+  # máquina. Os dois usam o mesmo terraform.tfstate (pasta montada) e são intercambiáveis.
+  # Outros comandos: docker compose run --rm terraform plan | output | apply -var 'demo={...}' | destroy
+  terraform:
+    image: hashicorp/terraform:1.15.9
+    network_mode: "service:ministack"
+    working_dir: /infra
+    volumes:
+      - ./infra-terraform:/infra
+      # Providers no filesystem Linux do Docker: no bind mount do Windows o
+      # provider AWS (centenas de MB) pode exceder o timeout ao iniciar.
+      - terraform-data:/terraform-data
+    environment:
+      TF_IN_AUTOMATION: "1"
+      TF_DATA_DIR: /terraform-data
+      LAN_IP: ${LAN_IP:-}
+    entrypoint: ["/bin/sh", "/infra/scripts/tf.sh"]
+    command: ["up"]
+    depends_on:
+      ministack:
+        condition: service_healthy
+      central-image:
+        condition: service_completed_successfully
+      auditoria-image:
+        condition: service_completed_successfully
+      ramal-image:
+        condition: service_completed_successfully
+      audio-relay-image:
+        condition: service_completed_successfully
+
+volumes:
+  ministack-state:
+  terraform-data:
+
+networks:
+  sip-local:
+    name: sip-local

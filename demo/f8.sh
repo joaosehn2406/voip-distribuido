@@ -34,6 +34,6 @@ DUP=0; for id in $IDS; do [ "$(mensagens_da_chamada "$id")" = 1 ] || DUP=$((DUP 
 confere "$DUP" 0 "itens com mais de um efeito"
 mostra_filas
 
-passo "Restaurando (1 réplica)"
+passo "Restaurando (2 réplicas, o padrão)"
 tf_demo '{}' auditoria-consumer
 fim

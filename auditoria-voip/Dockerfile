@@ -5,7 +5,7 @@ RUN apt-get update -qq && \
     rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
-COPY Gemfile ./
+COPY Gemfile Gemfile.lock ./
 RUN bundle install
 COPY . .
 

@@ -127,6 +127,24 @@ public sealed class MediaNodeTests : IDisposable
     }
 
     [Fact]
+    public void Delete_before_put_leaves_a_mark_and_the_late_put_does_not_open_a_session()
+    {
+        var api = new ControlApi("media-test", "10.0.0.5", _sessions);
+
+        // A Central desistiu (sem resposta a tempo) e cancelou; o PUT original chega depois, ainda no prazo
+        Assert.Equal(204, api.Handle("DELETE", "/sessions/ambigua").Code);
+        Assert.Equal(410, api.Handle("PUT", "/sessions/ambigua").Code);
+        Assert.Equal(0, _sessions.ActiveSessions);
+
+        // Chamada encerrada também não reabre com um PUT repetido/atrasado
+        Assert.Equal(201, api.Handle("PUT", "/sessions/encerrada").Code);
+        Assert.Equal(204, api.Handle("DELETE", "/sessions/encerrada").Code);
+        Assert.Equal(410, api.Handle("PUT", "/sessions/encerrada").Code);
+        Assert.Equal(0, _sessions.ActiveSessions);
+        Assert.Equal(12, _sessions.FreePorts);
+    }
+
+    [Fact]
     public async Task Http_roundtrip_returns_host_and_ports()
     {
         using var server = new ControlServer(IPAddress.Loopback, 0, new ControlApi("media-test", "10.0.0.5", _sessions).Handle);

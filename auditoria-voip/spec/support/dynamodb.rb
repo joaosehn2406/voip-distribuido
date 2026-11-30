@@ -14,6 +14,7 @@ module DynamoTestTable
   ENV["AWS_SECRET_ACCESS_KEY"] ||= "test"
   ENV["AWS_REGION"] ||= "us-east-1"
   ENV["DYNAMODB_CALLS_TABLE"] = "chamadas-test-#{SecureRandom.hex(6)}"
+  ENV["DYNAMODB_INBOX_TABLE"] = "mensagens-test-#{SecureRandom.hex(6)}"
 
   def self.client
     CallRepository.client
@@ -23,9 +24,13 @@ module DynamoTestTable
     ENV.fetch("DYNAMODB_CALLS_TABLE")
   end
 
-  def self.items
+  def self.inbox
+    ENV.fetch("DYNAMODB_INBOX_TABLE")
+  end
+
+  def self.items(table = name)
     result = []
-    params = { table_name: name }
+    params = { table_name: table }
     loop do
       page = client.scan(params)
       result.concat(page.items)
@@ -40,12 +45,19 @@ module DynamoTestTable
     items.size
   end
 
+  # messageIds que produziram o efeito no item da chamada (conjunto message_ids)
   def self.messages(call_id)
-    client.get_item(table_name: name, key: { "call_id" => call_id }).item&.fetch("messages", {}) || {}
+    CallRepository.new.message_ids(call_id)
+  end
+
+  # Itens do inbox (uma linha por messageId processado)
+  def self.inbox_items
+    items(inbox)
   end
 
   def self.clear
     items.each { |item| client.delete_item(table_name: name, key: { "call_id" => item["call_id"] }) }
+    inbox_items.each { |item| client.delete_item(table_name: inbox, key: { "message_id" => item["message_id"] }) }
   end
 
   def self.install
@@ -55,9 +67,16 @@ module DynamoTestTable
           attribute_definitions: [{ attribute_name: "call_id", attribute_type: "S" }],
           key_schema: [{ attribute_name: "call_id", key_type: "HASH" }])
         DynamoTestTable.client.wait_until(:table_exists, table_name: DynamoTestTable.name) { |w| w.delay = 0.2 }
+        DynamoTestTable.client.create_table(table_name: DynamoTestTable.inbox, billing_mode: "PAY_PER_REQUEST",
+          attribute_definitions: [{ attribute_name: "message_id", attribute_type: "S" }],
+          key_schema: [{ attribute_name: "message_id", key_type: "HASH" }])
+        DynamoTestTable.client.wait_until(:table_exists, table_name: DynamoTestTable.inbox) { |w| w.delay = 0.2 }
       end
       config.before { DynamoTestTable.clear }
-      config.after(:suite) { DynamoTestTable.client.delete_table(table_name: DynamoTestTable.name) }
+      config.after(:suite) do
+        DynamoTestTable.client.delete_table(table_name: DynamoTestTable.name)
+        DynamoTestTable.client.delete_table(table_name: DynamoTestTable.inbox)
+      end
     end
   end
 end

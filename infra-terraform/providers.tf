@@ -25,6 +25,7 @@ provider "aws" {
       rds              = endpoints.value
       secretsmanager   = endpoints.value
       servicediscovery = endpoints.value
+      sns              = endpoints.value
       sqs              = endpoints.value
       ssm              = endpoints.value
       sts              = endpoints.value

@@ -15,7 +15,7 @@ resource "aws_lb" "internal" {
 }
 
 resource "aws_lb_target_group" "internal" {
-  for_each = aws_lb.internal
+  for_each = var.use_ministack ? local.http_targets : toset([])
 
   name        = substr("${local.name}-${each.key}-http", 0, 32)
   port        = local.http_target_port[each.key]
@@ -32,9 +32,9 @@ resource "aws_lb_target_group" "internal" {
 }
 
 resource "aws_lb_listener" "internal" {
-  for_each = aws_lb.internal
+  for_each = var.use_ministack ? local.http_targets : toset([])
 
-  load_balancer_arn = each.value.arn
+  load_balancer_arn = aws_lb.internal[each.key].arn
   port              = 80
   protocol          = "HTTP"
 

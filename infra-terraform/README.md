@@ -3,8 +3,10 @@
 Terraform que sobe os microsserviços em ECS, numa subnet privada, rodando localmente no MiniStack (`localhost:4566`). O mesmo código sobe na AWS real com `use_ministack = false`. O frontend são softphones de verdade (MicroSIP, Linphone). O áudio de cada chamada passa por um dos **nós de mídia** (`media-1`, `media-2`), e a Central escolhe o nó pelo heartbeat no DynamoDB.
 
 ```
-                SQS chamadas-encerradas ──────► Auditoria (consumer, upsert) ──────► DynamoDB chamadas
-                         ▲ outbox                                                        ▲
+                         ┌─► SQS chamadas-encerradas ──► Auditoria (consumer, transação) ──► DynamoDB chamadas + inbox
+  SNS chamadas-encerradas┤                                                                  ▲
+                         └─► SQS ramal-chamadas-encerradas ──► Ramal (libera sessão + estatísticas, inbox no Postgres)
+                         ▲ outbox (publica 1 vez)                                           │
 Ramal 1001 ◄──SIP──► Central SIP ◄──SIP──► Ramal 1002                      API /api/v1/calls (lê)
  (MicroSIP)      (registrar + proxy)       (Linphone)
      ┆               │            │             ┆
@@ -27,17 +29,20 @@ Interno (fora do desenho): a Central autoriza cada chamada no ramal (Java) e gua
 | `central` | C# | HTTP + workers (escala, R4/F8) | 8080/tcp |
 | `media-1` | C# | Relay RTP persistente (código do `audio-relay/`) | 10000-10039/udp, controle 10000/tcp |
 | `media-2` | C# | Idem, outra faixa | 10100-10139/udp, controle 10100/tcp |
-| `auditoria-consumer` | Ruby | Consome `chamadas-encerradas` e faz upsert em `chamadas` | nenhuma |
+| `auditoria-consumer` | Ruby | Consome `chamadas-encerradas` e grava `chamadas` + inbox numa transação; **2 réplicas** por padrão (R4) | nenhuma |
 | `auditoria` | Ruby | API `/api/v1/calls`, lendo `chamadas` | 3000/tcp |
-| `ramal` | Java | Cadastro de ramais + autorização de cada chamada | 8080/tcp |
+| `ramal` | Java | Cadastro de ramais + autorização de cada chamada; consome `ramal-chamadas-encerradas` | 8080/tcp |
 
 ## Dados
 
 | Onde | Quem grava | Quem lê |
 |---|---|---|
 | DynamoDB `chamadas` (chave `call_id`) | `auditoria-consumer` (upsert idempotente) | `auditoria` (API) |
+| DynamoDB `auditoria-mensagens` (chave `message_id`) | `auditoria-consumer`, na mesma `TransactWriteItems` do item | `auditoria-consumer` (dedup) |
 | DynamoDB `media-nodes` (chave `node_id`, TTL em `expires_at`) | cada nó de mídia, a cada 5 s | Central (Scan) |
-| SQS `chamadas-encerradas` (+ `-dlq`) | Central (outbox) | `auditoria-consumer` |
+| SNS `chamadas-encerradas` | Central (outbox, uma publicação por evento) | entrega nas duas filas abaixo (raw delivery) |
+| SQS `chamadas-encerradas` (+ `-dlq`) | SNS | `auditoria-consumer` |
+| SQS `ramal-chamadas-encerradas` (+ `-dlq`) | SNS | `ramal` |
 | RDS PostgreSQL: databases `central` e `ramal` | Central e ramal | só o dono de cada uma |
 
 No RDS, cada serviço tem usuário e senha próprios e só tem `CONNECT` na sua database. Quem cria databases e usuários é o container **`db-init`** de cada task (`scripts/db-init.sh`, imagem `postgres:16-alpine`): sobe com o usuário master, cria ou atualiza o usuário e a database, e termina; o app só sobe depois (`dependsOn: SUCCESS`). No MiniStack o `dependsOn` é ignorado, mas a Central tenta conectar por 60 s e o ramal por ~2,5 min.
@@ -48,9 +53,15 @@ No RDS, cada serviço tem usuário e senha próprios e só tem `CONNECT` na sua 
 2. A Central reserva os ramais no banco dela e chama `POST /sessions` no **ramal**, que confere se os dois existem, estão ativos e não passaram do limite. Recusa, queda ou demora → compensação (`failed`, ramais liberados, erro SIP para o chamador).
 3. **Áudio:** a Central faz Scan em `media-nodes`, descarta nós com heartbeat mais velho que `stale_seconds` ou sem 4 portas livres, e pede a sessão (`PUT /sessions/{callId}`) ao nó com **mais portas livres**. Nó cheio (503) ou fora do ar → tenta o próximo. Nenhum nó → `failed` (`audio_failure`/`audio_timeout`), tudo compensado.
 4. O SDP é reescrito: o chamador manda o áudio para a perna A do nó, o destino para a perna B. O destino toca.
-5. No `BYE`, a Central libera a sessão no nó (`DELETE /sessions/{callId}`) e no ramal, e grava `call.completed` na outbox, que vai para o SQS `chamadas-encerradas`. O `auditoria-consumer` faz upsert em `chamadas`.
+5. No `BYE`, a Central grava, na mesma transação, o encerramento, as liberações pendentes (ramal e nó) e o `call.completed` na outbox. Depois do commit libera a sessão no nó e no ramal (falhou ou caiu = o sweep refaz). A outbox publica o evento uma vez no SNS, que entrega uma cópia à Auditoria (grava `chamadas`) e outra ao Ramal (libera a sessão, se ainda aberta, e soma estatísticas).
 
 Cada chamada ocupa 4 portas do nó (RTP + RTCP de cada perna): 40 portas = 10 chamadas por nó. O nó publica o heartbeat a cada 5 s **e** logo depois de cada alocação ou liberação, então a segunda chamada simultânea já vai para o outro nó.
+
+## Multi-AZ, rede privada e escala
+
+- **Duas zonas** (`az_count = 2`): uma subnet pública e uma privada em cada; **um NAT Gateway por zona** (`nat_gateway_per_az`), com a subnet privada saindo pelo da própria zona; **RDS Multi-AZ** (`db_multi_az`); `media-1` na zona A e `media-2` na B; `central` e `auditoria` com 2 réplicas (o consumer também).
+- **Containers em subnets privadas, só com saída**: nenhuma task tem IP público. Security groups com permissão mínima: entrada só de quem chama (`ingress_from_services`/`ingress_cidrs`), saída só para 443 (APIs da AWS), 5432 (SG do banco), a porta do serviço chamado (SG dele), UDP para a rede dos ramais (entrada SIP e nós de mídia) e 4566 no MiniStack. O banco não tem saída.
+- **Ramal sob demanda** (`ramal_scaling`): a Central (worker `RamalScaler`) ajusta o `desiredCount` do serviço do Ramal: uma réplica por conversa em andamento, de `min` a `max`, descendo `scale_in_seconds` depois de a demanda cair. Um `terraform apply` volta o serviço para o `desired_count` do tfvars (o mínimo) e a Central reajusta em segundos.
 
 ## Como os serviços se acham
 
@@ -65,25 +76,26 @@ Cada chamada ocupa 4 portas do nó (RTP + RTCP de cada perna): 40 portas = 10 ch
 
 | Serviço | Variáveis |
 |---|---|
-| Central | `DATABASE_CONNECTION_STRING` (secret), `SQS_QUEUE_NAME`, `RAMAL_SERVICE_URL`, `AUDIO_RELAY_ENABLED`, `AUDIO_NODES_TABLE`, `AUDIO_NODE_STALE_SECONDS`, `AUDIO_START_TIMEOUT_MS`, `MEDIA_TIMEOUT_MS`, `RING_TIMEOUT_SECONDS`, `SIP_*` |
+| Central | `DATABASE_CONNECTION_STRING` (secret), `SNS_TOPIC_ARN`, `SQS_QUEUE_NAME`, `RAMAL_SERVICE_URL`, `AUDIO_RELAY_ENABLED`, `AUDIO_NODES_TABLE`, `AUDIO_NODE_STALE_SECONDS`, `AUDIO_START_TIMEOUT_MS`, `MEDIA_TIMEOUT_MS`, `RING_TIMEOUT_SECONDS`, `SIP_*` |
 | Nós de mídia | `NODE_ID`, `PORT_MIN`, `PORT_MAX`, `CONTROL_PORT`, `MEDIA_NODES_TABLE`, `HEARTBEAT_SECONDS`, `IDLE_TIMEOUT_SECONDS`, `ADVERTISE_HOST` (modo host) |
 | Auditoria (API) | `DYNAMODB_CALLS_TABLE`, `DYNAMODB_ENDPOINT` (só MiniStack), `SECRET_KEY_BASE` (gerado), `RAILS_ENV=production` |
-| Consumer | o mesmo da API + `SQS_QUEUE_URL`, `SQS_ENDPOINT` (só MiniStack), `SQS_VISIBILITY_TIMEOUT` |
-| Ramal | `DB_HOST/PORT/NAME/USER/PASSWORD` (secret), `CHAOS_LATENCY_MS`, `CHAOS_FAILURE_RATE` |
+| Consumer | o mesmo da API + `DYNAMODB_INBOX_TABLE`, `SQS_QUEUE_URL`, `SQS_ENDPOINT` (só MiniStack), `SQS_VISIBILITY_TIMEOUT` |
+| Ramal | `DB_HOST/PORT/NAME/USER/PASSWORD` (secret), `EVENTS_QUEUE_URL`, `SQS_ENDPOINT` (só MiniStack), `CHAOS_LATENCY_MS`, `CHAOS_FAILURE_RATE` |
 
-No MiniStack todos recebem `AWS_ACCESS_KEY_ID/SECRET=test`, e o ECS do MiniStack injeta `AWS_ENDPOINT_URL`. Na AWS vale a task role de cada serviço: a Central só tem `Scan` em `media-nodes`, cada nó só escreve em `media-nodes`, o consumer escreve e a API só lê `chamadas`.
+No MiniStack todos recebem `AWS_ACCESS_KEY_ID/SECRET=test`, e o ECS do MiniStack injeta `AWS_ENDPOINT_URL`. Na AWS vale a task role de cada serviço: a Central publica no tópico e só tem `Scan` em `media-nodes`; cada nó só escreve **o próprio item** em `media-nodes` (condição `dynamodb:LeadingKeys` = nome do nó); o consumer escreve `chamadas` e o inbox; a API só lê `chamadas`; o ramal só lê/apaga a própria fila. Cada fila só aceita mensagens do tópico (queue policy com `aws:SourceArn`).
 
 ## Subir no MiniStack
 
 O passo a passo completo (Linux e Windows) está em [`../SUBIR.md`](../SUBIR.md). Resumo:
 
 ```bash
-docker compose up -d                                   # MiniStack (nesta pasta)
-# imagens: central, auditoria, ramal, audio-relay (ver SUBIR.md)
-terraform init
-terraform apply                                        # tudo em awsvpc (testes automáticos)
-terraform apply -var lan_ip=192.168.0.10               # softphones de verdade na rede (IP desta máquina)
+cd ..                                                  # pasta voip-distribuido/
+docker compose up -d --build                           # MiniStack + 4 imagens + este Terraform (serviço "terraform")
+LAN_IP=192.168.0.10 docker compose up -d               # softphones de verdade na rede (IP desta máquina)
+docker compose run --rm terraform plan                 # qualquer comando do Terraform, sem instalar nada
 ```
+
+O serviço `terraform` do compose (`scripts/tf.sh`) roda `init` + `apply` e espera o ramal responder. Ele compartilha a rede do MiniStack, então `localhost:4566` lá dentro é o mesmo de fora: o Terraform da sua máquina (`terraform apply` nesta pasta, o fluxo manual antigo com `docker compose up -d` aqui para subir só o MiniStack) usa o mesmo `terraform.tfstate` e dá o mesmo resultado.
 
 Conferir:
 

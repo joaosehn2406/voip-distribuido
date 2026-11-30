@@ -16,7 +16,7 @@
       "additionalProperties": false,
       "required": ["callId", "caller", "callee", "startedAt", "endedAt", "durationSeconds", "status"],
       "properties": {
-        "callId": { "$ref": "#/$defs/nonblank" },
+        "callId": { "allOf": [{ "$ref": "#/$defs/nonblank" }, { "maxLength": 1024 }], "$comment": "mesmo limite da consulta GET /api/v1/calls/{call_id} (bytes; IDs da Central são ASCII)" },
         "caller": { "$ref": "#/$defs/nonblank" },
         "callee": { "$ref": "#/$defs/nonblank" },
         "startedAt": { "$ref": "#/$defs/timestamp" },

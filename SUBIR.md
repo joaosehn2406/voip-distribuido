@@ -3,8 +3,9 @@
 Tudo roda na sua máquina, dentro do **MiniStack** (emulador da AWS em `localhost:4566`). O Terraform cria a "AWS" lá dentro: ECS, SQS, DynamoDB, RDS. Cada serviço ECS vira um container Docker de verdade. Nenhuma credencial da AWS real é usada.
 
 ```
-SQS chamadas-encerradas ──► Auditoria (upsert) ──► DynamoDB chamadas
-         ▲
+                         ┌─► SQS chamadas-encerradas ──► Auditoria (transação) ──► DynamoDB chamadas + inbox
+SNS chamadas-encerradas ─┤
+         ▲ outbox        └─► SQS ramal-chamadas-encerradas ──► Ramal (libera sessão + estatísticas)
 Ramal 1001 ◄─SIP─► Central SIP ◄─SIP─► Ramal 1002
   (MicroSIP)        │       │          (Linphone)
        ┆ RTP     media-1  media-2         RTP ┆
@@ -12,12 +13,12 @@ Ramal 1001 ◄─SIP─► Central SIP ◄─SIP─► Ramal 1002
                     └─heartbeat 5 s─► DynamoDB media-nodes ◄─ Scan da Central
 ```
 
-Há dois jeitos de subir, e o segundo é só um `terraform apply` a mais. Os cenários de falha da apresentação (F1–F8) estão no fim, com um script para cada.
+**Um comando sobe tudo** (pasta `voip-distribuido/`): `docker compose up -d --build`. Ele builda as 4 imagens, sobe o MiniStack e roda o Terraform num container (serviço `terraform`), que cria a infra e os 7 serviços e espera o ramal responder. Rodar de novo não duplica nada. Os cenários de falha da apresentação (F1–F8) estão no fim, com um script para cada.
 
 | Modo | Comando | Para quê |
 |---|---|---|
-| **Padrão** | `terraform apply` | tudo na rede do Docker; teste automático de SIP + áudio (sem softphone) |
-| **Softphones** | `terraform apply -var lan_ip=<IP da máquina>` | MicroSIP/Linphone de verdade ligando entre si pela rede |
+| **Padrão** | `docker compose up -d --build` | tudo na rede do Docker; teste automático de SIP + áudio (sem softphone) |
+| **Softphones** | `LAN_IP=<IP da máquina> docker compose up -d` | MicroSIP/Linphone de verdade ligando entre si pela rede |
 
 > **Testado:** Linux (Ubuntu, Docker Engine 29, Terraform 1.15), nos dois modos. **Windows:** os passos seguem a documentação do Docker Desktop e do WSL, mas não foram executados num Windows.
 
@@ -28,39 +29,37 @@ Há dois jeitos de subir, e o segundo é só um `terraform apply` a mais. Os cen
 ### 1. Pré-requisitos (uma vez)
 
 - **Docker Engine** com o plugin compose: `curl -fsSL https://get.docker.com | sh` e `sudo usermod -aG docker $USER` (saia e entre de novo na sessão).
-- **Terraform** >= 1.6: <https://developer.hashicorp.com/terraform/install>
-- **AWS CLI v2** (só para conferir as coisas): <https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html>
+- **AWS CLI v2** (para conferir as coisas e para os scripts de `demo/`): <https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html>
+- **Terraform** >= 1.6 é **opcional**: o compose já roda o Terraform num container (`docker compose run --rm terraform <comando>`). Se instalar (<https://developer.hashicorp.com/terraform/install>), o da máquina e o do container usam o mesmo estado.
 - ~8 GB de RAM livres e as portas `4566` e `15432` livres.
 
 Não precisa de .NET, Java nem Ruby: tudo compila dentro do `docker build`.
 
-### 2. Imagens
+### 2. Subir tudo (um comando)
 
-Na pasta `voip-distribuido/` (a primeira vez baixa os SDKs e leva alguns minutos):
+Na pasta `voip-distribuido/` (a primeira vez baixa os SDKs e builda as imagens: alguns minutos):
+
+```bash
+docker compose up -d --build
+docker compose logs -f terraform      # termina com "== pronto: 7 serviços ECS no ar"
+```
+
+O que ele faz: builda `central`, `auditoria`, `ramal` (rodando os testes JUnit) e `audio-relay`; sobe o MiniStack; roda `terraform init` + `apply` em `infra-terraform/` (126 recursos, ~1,5 min) e espera o ramal responder pelo ALB emulado. `--build` só refaz o que mudou.
+
+<details><summary>Fluxo manual equivalente (passo a passo, como antes)</summary>
 
 ```bash
 docker build -t central:latest     -f CentralVoip/src/Central.Api/Dockerfile CentralVoip
 docker build -t auditoria:latest   auditoria-voip
 docker build -t ramal:latest       ramal-service
 docker build -t audio-relay:latest audio-relay
-```
-
-### 3. MiniStack
-
-```bash
 cd infra-terraform
-docker compose up -d
-curl -s http://localhost:4566/_ministack/health | head -c 80; echo    # responde {"services": ...
+docker compose up -d            # só o MiniStack (mesmo projeto "voip" do compose de cima)
+terraform init && terraform apply
 ```
+</details>
 
-### 4. Infra (modo padrão)
-
-```bash
-terraform init
-terraform apply            # confira o plano e digite yes
-```
-
-Espere 1 a 2 minutos (o MiniStack sobe o Postgres e os containers) e confira:
+Confira:
 
 ```bash
 export AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test AWS_DEFAULT_REGION=us-east-1
@@ -72,12 +71,12 @@ $AWS dynamodb scan --table-name media-nodes \
      --query 'Items[].[node_id.S,host.S,free_ports.N]' --output table         # media-1 e media-2 com 40 portas livres
 ```
 
-### 5. Teste automático (SIP + áudio, sem softphone)
+### 3. Teste automático (SIP + áudio, sem softphone)
 
 Quatro "ramais" de mentira registram na Central, fazem duas chamadas ao mesmo tempo e trocam áudio pelos nós de mídia:
 
 ```bash
-cd ..    # volta para voip-distribuido/
+# na pasta voip-distribuido/
 SIP=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' \
       $(docker ps --format '{{.Names}}' | grep -E 'ministack-ecs-.*-central-sip$'))
 docker run --rm --network sip-local -v "$PWD/audio-relay/scripts:/s:ro" python:3.12-alpine \
@@ -96,14 +95,14 @@ AUD=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}
 docker run --rm --network sip-local curlimages/curl -s "http://$AUD:3000/api/v1/calls?per_page=5"
 ```
 
-### 6. Softphones de verdade (MicroSIP, Linphone)
+### 4. Softphones de verdade (MicroSIP, Linphone)
 
 1. Descubra o IP da máquina na rede: `ip route get 1.1.1.1` (o número depois de `src`, ex.: `192.168.0.10`).
-2. Suba nesse modo:
+2. Suba nesse modo (da pasta `voip-distribuido/`):
    ```bash
-   cd infra-terraform
-   terraform apply -var lan_ip=192.168.0.10
+   LAN_IP=192.168.0.10 docker compose up -d
    ```
+   (equivale a `terraform apply -var lan_ip=192.168.0.10` em `infra-terraform/`)
    A `central-sip` e os nós de mídia passam a escutar direto nas portas da máquina: 5060/udp (SIP), 10000-10039/udp e 10100-10139/udp (áudio).
 3. Firewall (se estiver ligado): `sudo ufw allow 5060/udp && sudo ufw allow 10000:10139/udp`.
 4. Configure os softphones (os ramais 1001 a 1040 e 2001 a 2040 existem no serviço de ramal):
@@ -123,26 +122,29 @@ docker run --rm --network sip-local curlimages/curl -s "http://$AUD:3000/api/v1/
    $AWS dynamodb scan --table-name media-nodes --query 'Items[].[node_id.S,free_ports.N]' --output table   # um nó com 36
    curl -s http://192.168.0.10:10000/stats      # media-1: sessão, pernas travadas, pacotes
    ```
-   Depois do "desligar", a chamada aparece em `chamadas` (passo 5).
-6. Para voltar ao modo padrão: `terraform apply` (sem o `-var`).
+   Depois do "desligar", a chamada aparece em `chamadas` (passo 3).
+6. Para voltar ao modo padrão: `docker compose up -d` (sem `LAN_IP`).
+
+O INVITE só é aceito do mesmo endereço IP em que o ramal se registrou, e BYE/CANCEL só dos dois lados da chamada: um softphone de terceiro não derruba nem origina chamada em nome de outro ramal (veja `VALIDACAO.md`).
 
 Teste sem softphone também funciona nesse modo, direto da máquina:
 `MINISTACK=http://localhost:4566 python3 audio-relay/scripts/teste_sip_audio.py 192.168.0.10`
 
-### 7. Derrubar
+### 5. Derrubar
 
 ```bash
-cd infra-terraform
-terraform destroy          # remove tudo de dentro do MiniStack
-docker compose down -v     # para o MiniStack e apaga o estado dele
-docker rm -f voip-demo-tools 2>/dev/null   # container de apoio dos scripts de demo/
+docker compose run --rm terraform destroy -auto-approve   # remove tudo de dentro do MiniStack
+docker compose down -v                                    # para o MiniStack e apaga o estado dele
+docker rm -f voip-demo-tools 2>/dev/null                  # container de apoio dos scripts de demo/
 ```
 
-Para subir de novo depois: passos 3 e 4. Se a máquina reiniciou com o ambiente no ar, veja "Problemas comuns" (o MiniStack parado não volta inteiro).
+Para subir de novo depois: passo 2. Se a máquina reiniciou com o ambiente no ar, veja "Problemas comuns" (o MiniStack morto não volta inteiro).
 
 ---
 
 ## Windows
+
+> **V4.4:** para um roteiro linear de instalação, subida e testes no PowerShell, comece por [`tutorial.md`](tutorial.md). Os cenários `demo/*.sh` têm a entrada `demo/executar.ps1` (requer Git for Windows). O teste SIP/RTP tem a entrada `demo/testar-sip.ps1`. O F6 desta versão recupera o IP do MiniStack se outra tarefa o ocupar durante a queda.
 
 Existem dois caminhos:
 
@@ -158,37 +160,24 @@ Se o objetivo é a demonstração com MicroSIP, vá direto para o **B**.
 #### A1. Pré-requisitos
 
 - **Docker Desktop** 4.34+ com o backend WSL 2 e containers Linux (o padrão). Em *Settings → Resources*, deixe pelo menos 8 GB de memória.
-- **Terraform** e **AWS CLI**, num PowerShell:
+- **AWS CLI** (o Terraform é opcional: roda dentro do compose), num PowerShell:
   ```powershell
-  winget install Hashicorp.Terraform
   winget install Amazon.AWSCLI
   ```
   Feche e abra o PowerShell depois.
 - Extraia o zip numa pasta sem acentos (ex.: `C:\voip\voip-distribuido`). Se os arquivos vierem do Git, use `git config --global core.autocrlf false` antes do clone: os scripts `.sh` e o `bin/docker-entrypoint` quebram com fim de linha do Windows (CRLF).
 
-#### A2. Imagens
+#### A2. Subir tudo
 
 ```powershell
 cd C:\voip\voip-distribuido
-docker build -t central:latest     -f CentralVoip/src/Central.Api/Dockerfile CentralVoip
-docker build -t auditoria:latest   auditoria-voip
-docker build -t ramal:latest       ramal-service
-docker build -t audio-relay:latest audio-relay
-```
-
-#### A3. MiniStack e infra
-
-```powershell
-cd infra-terraform
-docker compose up -d
-curl.exe -s http://localhost:4566/_ministack/health
-terraform init
-terraform apply
+docker compose up -d --build
+docker compose logs -f terraform      # termina com "== pronto"
 ```
 
 O `docker-compose.yml` monta o `/var/run/docker.sock`: no Docker Desktop isso funciona igual, e é por ele que o MiniStack cria os containers do ECS.
 
-#### A4. Conferir
+#### A3. Conferir
 
 ```powershell
 $env:AWS_ACCESS_KEY_ID = "test"; $env:AWS_SECRET_ACCESS_KEY = "test"; $env:AWS_DEFAULT_REGION = "us-east-1"
@@ -197,7 +186,7 @@ docker ps --format "{{.Names}}`t{{.Status}}" | Select-String ministack-ecs
 aws --endpoint-url http://localhost:4566 dynamodb scan --table-name media-nodes --query "Items[].[node_id.S,host.S,free_ports.N]" --output table
 ```
 
-#### A5. Teste automático
+#### A4. Teste automático
 
 No Windows os IPs dos containers (172.x) não são alcançáveis do PowerShell, então o teste roda num container dentro da rede `sip-local`:
 
@@ -217,16 +206,18 @@ $AUD = docker inspect -f "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end
 docker run --rm --network sip-local curlimages/curl -s "http://${AUD}:3000/api/v1/calls?per_page=5"
 ```
 
-#### A6. Softphones com Docker Desktop (experimental)
+#### A5. Softphones com Docker Desktop (procedimento antigo)
+
+**V4.4:** para o teste validado com dois MicroSIP e áudio no mesmo Windows, siga [MICROSIP-WINDOWS.md](MICROSIP-WINDOWS.md). Neste computador, o modo host direto recebeu UDP mas não devolveu as respostas; as pontes com portas publicadas resolveram SIP e RTP. Os passos abaixo permanecem como referência histórica.
 
 1. *Settings → Resources → Network → Enable host networking* (exige login no Docker Desktop). Aplique e reinicie.
 2. IP do Windows: `ipconfig` (adaptador da rede local, ex.: `192.168.0.10`).
-3. `terraform apply -var lan_ip=192.168.0.10`
+3. `$env:LAN_IP = "192.168.0.10"; docker compose up -d`
 4. Libere o firewall do Windows (PowerShell como administrador):
    ```powershell
    New-NetFirewallRule -DisplayName "VoIP SIP e RTP" -Direction Inbound -Protocol UDP -LocalPort 5060,10000-10139 -Action Allow
    ```
-5. Configure o MicroSIP como na tabela do Linux (passo 6).
+5. Configure o MicroSIP como na tabela do Linux (passo 4).
 
 Se o registro funcionar mas o áudio não (ou nada responder em UDP), é a limitação conhecida do host networking do Docker Desktop com UDP: use o caminho **B**.
 
@@ -251,12 +242,12 @@ Com a rede espelhada (*mirrored*), o Ubuntu do WSL usa o mesmo IP do Windows. Os
    New-NetFirewallRule -DisplayName "VoIP SIP e RTP" -Direction Inbound -Protocol UDP -LocalPort 5060,10000-10139 -Action Allow
    ```
 4. Se o Docker Desktop estiver instalado, feche-o (ou desligue *Settings → Resources → WSL integration* para essa distro), para não haver dois Docker disputando.
-5. Dentro do Ubuntu, instale o Docker Engine, o Terraform e a AWS CLI como no **Linux, passo 1**.
+5. Dentro do Ubuntu, instale o Docker Engine e a AWS CLI (Terraform é opcional) como no **Linux, passo 1**.
 6. Copie o projeto para dentro do Linux (é bem mais rápido que trabalhar em `/mnt/c`):
    ```bash
    cp -r /mnt/c/voip/voip-distribuido ~/ && cd ~/voip-distribuido
    ```
-7. Siga o **Linux, passos 2 a 7**. No passo 6, `ip route get 1.1.1.1` dentro do WSL já mostra o IP do Windows: é ele que vai no `lan_ip` e no MicroSIP.
+7. Siga o **Linux, passos 2 a 5**. No passo 4, `ip route get 1.1.1.1` dentro do WSL já mostra o IP do Windows: é ele que vai no `lan_ip` e no MicroSIP.
 
 ---
 
@@ -266,15 +257,15 @@ Cada cenário tem um script em `demo/` que **provoca a falha, mostra os logs e o
 
 ### Antes de apresentar
 
-- Ambiente no ar (Linux passos 1 a 4, ou Windows). Os scripts usam `docker`, `terraform` e `aws` e funcionam no **Linux e no WSL**; no Windows sem WSL, rode-os no **Git Bash** (testados só no Linux).
+- Ambiente no ar (`docker compose up -d --build`). Os scripts usam `docker` e `aws` (e o `terraform` da máquina se houver; senão o do compose) e funcionam no **Linux e no WSL**; no Windows sem WSL, use `demo/executar.ps1` no PowerShell (que chama o Git Bash). O ensaio completo no Windows ainda precisa de validação com Docker Desktop e AWS CLI instalados.
 - Rode tudo da pasta `voip-distribuido/`:
   ```bash
   ./demo/estado.sh          # foto do sistema: serviços, banco da Central, ramal, nós, filas, Auditoria
-  ./demo/todos.sh           # ensaio: os 11 roteiros em sequência (~12 min) e um placar no fim
+  ./demo/todos.sh           # ensaio: os 13 roteiros em sequência (~16 min) e um placar no fim
   DEMO_PAUSA=1 ./demo/f1.sh # ao vivo: para em cada passo e espera Enter (dá tempo de explicar)
   ./demo/restaurar.sh       # se algo ficou pela metade: religa tudo e desliga os botões de falha
   ```
-- Os botões de falha são a variável `demo` do Terraform (`infra-terraform/demo.tf`). `terraform apply` sem ela volta tudo ao normal. Os scripts mantêm o `lan_ip` sozinhos; **à mão, se você usa softphones, repita o `-var lan_ip=...` em todo `terraform apply`** (senão a Central volta para o modo padrão).
+- Os botões de falha são a variável `demo` do Terraform (`infra-terraform/demo.tf`). `terraform apply` sem ela volta tudo ao normal (sem Terraform na máquina: `docker compose run --rm terraform apply -auto-approve -var 'demo={...}'`). Os scripts mantêm o `lan_ip` sozinhos; **à mão, se você usa softphones, repita o `-var lan_ip=...` em todo `terraform apply`** (senão a Central volta para o modo padrão).
 - Para mostrar logs ao vivo, deixe um terminal aberto em: `docker logs -f $(docker ps --format '{{.Names}}' | grep -E 'central-sip$')` (troque `central-sip` por `auditoria-consumer`, `ramal`, `media-1`...).
 
 | # | Script | Tempo |
@@ -287,6 +278,8 @@ Cada cenário tem um script em `demo/` que **provoca a falha, mostra os logs e o
 | F6 | `./demo/f6.sh [segundos]` | ~1,5 min |
 | F7 | `./demo/f7.sh` (ramal atrasado) · `./demo/f7.sh midia` (nó congelado) | ~1 min |
 | F8 | `./demo/f8.sh [chamadas]` | ~1,5 min |
+| T01 | `./demo/t01.sh` (Central morre logo depois de encerrar, com o ramal fora) | ~1 min |
+| Escala | `./demo/escala-ramal.sh` (3 conversas: o Ramal vai de 1 a 3 réplicas e volta a 1) | ~2 min |
 
 ### F1 — Compensação
 
@@ -320,17 +313,17 @@ aws --endpoint-url http://localhost:4566 dynamodb get-item --table-name chamadas
 
 ### F3 — Mensagem duplicada
 
-**Provocar:** republicar a mesma mensagem (mesmo `messageId`) 5 vezes.
+**Provocar:** republicar o mesmo evento (mesmo `messageId`) 5 vezes **no tópico**: cada publicação chega às duas filas assinantes, então os **dois** consumidores (Auditoria e Ramal) recebem 5 cópias.
 ```bash
 for i in 1 2 3 4 5; do
-  aws --endpoint-url http://localhost:4566 sqs send-message \
-    --queue-url http://localhost:4566/000000000000/chamadas-encerradas \
-    --message-body file://auditoria-voip/contracts/call.completed.v1.example.json
+  aws --endpoint-url http://localhost:4566 sns publish \
+    --topic-arn arn:aws:sns:us-east-1:000000000000:chamadas-encerradas \
+    --message file://auditoria-voip/contracts/call.completed.v1.example.json
 done
 ```
 O script `./demo/f3.sh` faz o mesmo com um evento novo a cada execução.
 
-**Esperado:** um único efeito. O consumer loga 1 `result=processed` e 4 `result=duplicate`, e em `chamadas` há 1 item com 1 messageId (campo `messages`).
+**Esperado:** um único efeito em cada consumidor. A Auditoria loga 1 `result=processed` e 4 `result=duplicate`, e há 1 item em `chamadas` com 1 messageId (`message_ids`) e 1 linha no inbox `auditoria-mensagens`, gravados na mesma transação. O Ramal loga o mesmo (`Evento processado: … result=processed` e 4 `duplicate`) e tem 1 linha em `processed_events` (`GET /stats/events`).
 
 ### F4 — Mensagem venenosa
 
@@ -398,6 +391,12 @@ Gere carga com `./demo/f8.sh` (30 chamadas completas em paralelo).
 
 **Mostrar:** a contagem por réplica que o script imprime, ou `docker logs <réplica> | grep -c processed` em cada uma.
 
+### T01 — Central morre depois do commit (falha surpresa provável)
+
+**Provocar:** `./demo/t01.sh`: chamada em conversa, `docker pause` no ramal, desligar (a liberação HTTP falha), `docker kill` na `central` e `docker unpause` no ramal.
+
+**Esperado:** o encerramento gravou, no mesmo commit, a linha `pending_releases (call_id, 'ramal')`. Quando o ramal volta, a sessão é liberada sem mexer no banco: pelo sweep da `central-sip` (`Liberação pendente (ramal) … concluída`) e/ou pelo próprio ramal ao consumir o `call.completed`. Nenhuma sessão `open` sobra e a chamada seguinte entre os mesmos ramais completa.
+
 ### Falha surpresa: o que prever
 
 | Se o professor derrubar… | O que deve acontecer |
@@ -405,10 +404,13 @@ Gere carga com `./demo/f8.sh` (30 chamadas completas em paralelo).
 | um nó de mídia (`docker kill`) | as chamadas novas vão para o outro nó (o heartbeat do morto envelhece em 15 s e, até lá, a Central desiste dele em 2 s). As chamadas em curso nele perdem o áudio, mas a sinalização segue. O ECS sobe outro em segundos e ele volta a publicar heartbeat |
 | os dois nós de mídia | chamadas novas `failed` / `audio_failure` (503), com tudo compensado (como em F1 midia) |
 | o ramal | chamadas novas `failed` / `media_failure`, compensadas. As que terminam nesse meio-tempo deixam a liberação pendente, que é refeita quando o ramal volta. O ECS o recria |
-| a `central` (HTTP) | o ECS a recria. A `central-sip` também processa chamadas (o worker roda nas duas), então nada para. Chamadas presas em `connecting` são compensadas pelo sweep em 15 s |
+| uma `central` (HTTP) | a outra réplica (são 2) e a `central-sip` seguem; o ECS a recria. Chamadas presas em `connecting` são compensadas pelo sweep em 15 s |
+| uma réplica do `ramal` | as outras seguem (o Ramal roda de 1 a 3 réplicas conforme as conversas); o ECS repõe e a Central reajusta pela demanda |
 | a `central-sip` | os registros SIP (em memória) se perdem; os softphones registram de novo sozinhos. Chamadas em curso perdem a sinalização |
-| o `auditoria-consumer` | a fila acumula e a Central não é afetada. Quando o ECS o recria, ele consome o acúmulo (idempotente) |
+| um `auditoria-consumer` | a outra réplica (são 2 por padrão) continua consumindo; o que a morta tinha recebido e não confirmou volta depois da visibilidade. O ECS recria a réplica |
+| a Central logo depois de encerrar uma chamada (antes de liberar o ramal) | a intenção de liberar já estava gravada no mesmo commit (`pending_releases`): o sweep de qualquer réplica libera em ~15 s; e o Ramal também libera ao consumir o `call.completed` |
 | a `auditoria` (API) | só a consulta para; nenhum evento se perde |
+| o ramal | além do acima, os eventos ficam na fila dele (`ramal-chamadas-encerradas`) e são consumidos quando volta; a Auditoria não é afetada (fila própria) |
 | o broker | igual a F6 |
 
 ---
@@ -420,7 +422,7 @@ Gere carga com `./demo/f8.sh` (30 chamadas completas em paralelo).
 | `terraform apply` falha com `Creation of service was not idempotent` | um apply anterior caiu no meio e o serviço ficou no MiniStack sem estar no estado. Apague e repita: `aws --endpoint-url http://localhost:4566 ecs delete-service --cluster voip-local-cluster --service <nome> --force` e `terraform apply` |
 | Serviço com `runningCount 0` que não sai do lugar depois de erros | force uma nova subida: `aws --endpoint-url http://localhost:4566 ecs update-service --cluster voip-local-cluster --service <nome> --force-new-deployment` |
 | Mudou uma imagem (novo `docker build`) e o container continua velho | mesmo `--force-new-deployment` no serviço daquela imagem |
-| O MiniStack foi parado (`docker stop`, reinício da máquina, `docker compose down`) | ele derruba as tasks e o Postgres do RDS, e o que volta não bate com o estado do Terraform (testado: filas, tabelas e os nós de mídia sumiram). Recrie do zero: `docker compose down -v`, apague `terraform.tfstate*` em `infra-terraform/`, `docker compose up -d` e `terraform apply` (~1,5 min) |
+| O MiniStack foi parado (`docker stop`, reinício da máquina, `docker compose down`) | ele derruba as tasks e o Postgres do RDS, e o que volta não bate com o estado do Terraform (testado: filas, tabelas e os nós de mídia sumiram; o MiniStack só salva o estado num desligamento limpo e, ao subir, remove os containers que criou). Recrie do zero: `docker compose down -v`, apague `terraform.tfstate*` em `infra-terraform/` e `docker compose up -d --build` (~2 min) |
 | Um script de `demo/` foi interrompido no meio | `./demo/restaurar.sh` (religa o MiniStack na rede, despausa os nós, desliga os botões de falha, encerra chamadas penduradas) |
 | `media-nodes` vazia ou com heartbeat velho | `docker logs <container do media-1>`; o nó loga cada heartbeat que falha e cada sessão aberta/fechada |
 | Chamada `failed` com `audio_failure` | nenhum nó vivo com portas livres: confira `media-nodes` e os containers `media-*` |

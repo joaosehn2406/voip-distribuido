@@ -1,0 +1,73 @@
+# Testes de todos os serviços a cada push/PR (os mesmos comandos do VALIDACAO.md, em containers/runners Linux).
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  central:
+    name: Central (C#, 34 testes)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+      - run: dotnet test tests/Central.Tests
+        working-directory: CentralVoip
+
+  media:
+    name: Nó de mídia (C#, 14 testes)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+      - run: dotnet test tests/AudioRelay.Tests
+        working-directory: audio-relay
+
+  ramal:
+    name: Ramal (Java, JUnit no build da imagem)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t ramal:ci ramal-service
+
+  auditoria:
+    name: Auditoria (Ruby, 28 specs contra MiniStack)
+    runs-on: ubuntu-24.04
+    services:
+      ministack:
+        image: ministackorg/ministack:1.5.43
+        ports:
+          - 4566:4566
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t auditoria:ci auditoria-voip
+      - name: rspec
+        run: |
+          for _ in $(seq 1 30); do curl -sf http://localhost:4566/_ministack/health >/dev/null && break; sleep 2; done
+          docker run --rm --network host -v "$PWD/auditoria-voip:/app" -w /app \
+            -e DYNAMODB_ENDPOINT=http://localhost:4566 auditoria:ci bundle exec rspec
+
+  terraform:
+    name: Terraform (fmt + validate)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.15.9"
+      - run: terraform fmt -check -recursive
+        working-directory: infra-terraform
+      - run: terraform init -backend=false -input=false && terraform validate
+        working-directory: infra-terraform
+
+  compose:
+    name: docker compose (sintaxe)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker compose config -q && (cd infra-terraform && docker compose config -q)

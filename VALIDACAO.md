@@ -1,5 +1,7 @@
 # Validação local no MiniStack
 
+> **Última rodada: 2026-11-25** — correções da análise de preparação da defesa (fanout SNS com o Ramal consumindo, R1 atômico, liberação durável, `docker compose up` único, SIP). Ver a seção "Correções da análise de preparação da defesa".
+
 Data: 2026-11-23. Ambiente: **Linux** (Ubuntu) com Docker Engine 29.9, Terraform 1.15.9, aws-cli 2.38, MiniStack 1.5.43. Não há `dotnet`, Java nem Maven instalados: o build e os testes da Central rodaram num container `mcr.microsoft.com/dotnet/sdk:10.0`, e o ramal foi compilado dentro do próprio Dockerfile.
 
 Origem dos repositórios: `CentralVoip-main.zip` (commit `fb27f52`) e `auditoria-voip-main.zip` (commit `a0da646`), extraídos em `CentralVoip/` e `auditoria-voip/`.
@@ -165,18 +167,108 @@ Patches conferidos do zero: `CentralVoip-main.zip` + `ramal-integration` + `audi
 - **Long polling órfão.** Ao trocar as réplicas do consumer, o long polling (20 s) da réplica antiga continua registrado no MiniStack e pode "pegar" uma mensagem nova, que fica presa pela visibilidade antiga (120 s). Nada se perde (conferido: processada 120 s depois), mas atrasa. Os scripts esperam 21 s depois de trocar o consumer.
 - **Rollout preso** depois de várias falhas de subida de uma revisão: `aws ecs update-service --force-new-deployment` resolve.
 
+## Correções da análise de preparação da defesa (2026-11-25)
+
+Entrada: `../Analise_Completa_VoIP_e_Preparacao_Defesa.md` (seções 10, 11 e 14). Pedido: *"analisa o documento … e vai arrumando o código e o que for necessário"*. Tudo foi refeito e testado com o ambiente recriado do zero pelo comando único (`docker compose up -d --build`).
+
+### O que mudou no desenho
+
+```
+                                     ┌─► SQS chamadas-encerradas       ─► Auditoria (Ruby): chamadas + inbox, numa TransactWriteItems
+Central ─outbox─► SNS chamadas-encerradas
+  (publica 1 vez)                    └─► SQS ramal-chamadas-encerradas ─► Ramal (Java): libera a sessão + estatísticas, inbox no Postgres
+```
+
+- **Três serviços coordenados por eventos** (Central produz; Auditoria e Ramal consomem) e **um evento consumido por dois serviços** (fanout SNS → uma fila por interessado, cada uma com DLQ e raw delivery). Réplicas do mesmo consumidor continuam dividindo uma fila (R4), e não contam como "interessados".
+- **R1 nos dois consumidores:** o efeito e o registro do `messageId` estão na mesma transação local (DynamoDB `TransactWriteItems` na Auditoria; transação do Postgres no Ramal).
+- **Sistema inteiro com um `docker compose up`** na pasta `voip-distribuido/`: builda as 4 imagens, sobe o MiniStack e roda o Terraform num container que compartilha a rede do MiniStack (o mesmo `terraform.tfstate` do Terraform da máquina, que virou opcional).
+
+### Problema por problema (seção 10 da análise)
+
+| ID | Situação | O que foi feito | Como mostrar |
+|---|---|---|---|
+| P01 | **corrigido** | tópico SNS `chamadas-encerradas` com duas filas assinantes (Auditoria e Ramal); a outbox da Central publica no tópico (`SNS_TOPIC_ARN`) | `./demo/f3.sh` (5 publicações no tópico: cada consumidor 1 processed + 4 duplicate), `./demo/estado.sh` |
+| P02 | **corrigido** | o Ramal (Java) consome `call.completed`: libera a sessão da chamada se ainda estiver aberta e soma estatísticas por ramal (`GET /stats/extensions`) | logs `Evento processado` do ramal; `./demo/f6.sh` confere os dois consumidores |
+| P03 | **corrigido** | Auditoria: `Put` no inbox `auditoria-mensagens` + `Update` na chamada numa única `TransactWriteItems` | spec "is atomic (R1)": falha na escrita não deixa nem o item nem o `messageId` |
+| P04 | **corrigido** | inbox global por `messageId` (tabela própria). Mesmo `messageId` em outra chamada = `Conflict` → DLQ. Duplicata não reescreve nada (nem `updated_at`) | specs "message ID reused for another call" e "does not touch the stored item" |
+| P05 | **corrigido** | `pending_releases` gravado na **mesma transação** do encerramento/falha; 1ª tentativa logo após o commit, sweep de qualquer réplica em 15 s se o processo cair. Além disso o Ramal libera a sessão ao consumir o evento (caminho garantido pela outbox) | `./demo/t01.sh` (ramal congelado + `docker kill` na central logo depois do encerramento) |
+| P06 | parcial | BYE/200/CANCEL com o banco fora não são mais só logados: o comando é repetido com backoff por até 10 min. Se a `central-sip` morrer **e** o banco estiver fora ao mesmo tempo, o comando se perde (fica `in_call`) | código em `SipProxy.PersistInBackground` |
+| P07 | **corrigido** | BYE, re-INVITE, UPDATE e ACK só dos dois lados do diálogo (terceiro recebe 403); CANCEL só do chamador | teste `Bye_from_a_third_party_is_refused_and_does_not_end_the_call` |
+| P08 | parcial | INVITE só é aceito do endereço IP em que o chamador se registrou. REGISTER continua sem senha (a correção completa é Digest/TLS, que exigiria configurar senha nos softphones) | teste `Invite_from_an_address_other_than_the_callers_registration_is_forbidden` |
+| P09 | **corrigido** | transação SIP guarda a última resposta; retransmissão recebe a mesma resposta sem repetir o efeito (RFC 3261, 17.2) | teste `Retransmitted_request_gets_the_same_response_again…` |
+| P10 | **corrigido** | `HangupAsync` decide answered/missed com a linha travada (`FOR UPDATE`) | código (`CompleteAsync` com `outcome: null`) |
+| P11 | **corrigido** | PUT sem resposta válida = alocação ambígua: a Central manda DELETE em segundo plano para aquele nó | teste `Ambiguous_allocation_is_cancelled_on_the_node_that_did_not_answer` |
+| P12 | **corrigido** | o nó guarda uma marca por 10 min de cada chamada liberada (mesmo sem sessão): PUT depois do DELETE → `410 session_released` | teste `Delete_before_put_leaves_a_mark…` |
+| P13 | documentado | Scan + paginação em memória continuam (volume de uma central de ramais). Escala: GSI por data e cursor | — |
+| P14 | **corrigido** | `auditoria-consumer` com **2 réplicas por padrão**; F2 e F8 mudam para 2/3 e voltam a 2 | `./demo/estado.sh`, `./demo/f8.sh` |
+| P15 | **corrigido** | `docker-compose.yml` na raiz: MiniStack + build das 4 imagens + Terraform; reaplicar é idempotente | `docker compose up -d --build` do zero: 126 recursos, "== pronto" |
+| P16 | delimitado | causa encontrada no código do MiniStack 1.5.43: ele só grava o estado num desligamento limpo (`PERSIST_STATE`) e, ao subir, remove os containers que tinha criado (tasks e Postgres do RDS). Parar o processo do emulador não é recuperável **no emulador**; o F6 continua tirando o broker da rede (os processos e os dados ficam). Recriar do zero virou um comando | `./demo/f6.sh`; SUBIR.md, Problemas comuns |
+| P17 | **corrigido** | Ramal: mesmo `callId` com outros participantes → `409 session_conflict` | `POST /sessions` repetido com outro par |
+| P18 | decisão | regra única documentada: a Central admite **1 chamada por ramal** (a linha SIP fica ocupada → 486); `maxConcurrentCalls` do Ramal é o teto administrativo, e os dois precisam permitir | `ramal-service/README.md` |
+| P19 | **corrigido** | `callId` até 1024 bytes no contrato (`maxLength`), na Auditoria e no Ramal — o mesmo limite da consulta por id | spec "rejects a callId longer than…", `CallCompletedEventTest` |
+| P20 | **corrigido** | `ended_at` vem do relógio do banco (`clock_timestamp()` depois do lock), o mesmo de `started_at`/`answered_at` | código (`CompleteAsync`) |
+| P21 | **corrigido** | testes JUnit no Ramal (rodam no `docker build`), `Gemfile.lock`, pipeline `.github/workflows/ci.yml` (testes dos 4 serviços + `terraform validate`; checado com actionlint) | `.github/workflows/ci.yml` |
+| P22 | parcial | IAM dos nós de mídia: cada nó só escreve o próprio item (`dynamodb:LeadingKeys`). Saúde por processo continua como antes (API e consumer separados) | `infra-terraform/media.tf` |
+
+Outros da seção 11: **T16** (Ramal: `owner`/`department` acima da coluna → 400, não 500), **T22** (heartbeat "do futuro" é descartado), **ID da chamada** com o UUID inteiro (antes 32 bits por dia).
+
+### Testes desta rodada
+
+| O quê | Resultado |
+|---|---|
+| Central (`dotnet test`, container do SDK) | **28/28** (5 novos), build sem warnings |
+| Nó de mídia | **14/14** (1 novo) |
+| Auditoria (`rspec` contra um MiniStack descartável numa rede separada) | **28/28** (5 novos, 1 trocado: "falha entre os passos" virou "falha na transação não deixa nada") |
+| Ramal (`mvn test`, também no `docker build`) | **4/4** (novos: contrato do evento do lado do Ramal) |
+| Pipeline `.github/workflows/ci.yml` | `actionlint` sem avisos. Não executado no GitHub (o repositório ainda não foi publicado) |
+| Patches | `CentralVoip-main.zip` + 4 patches == `CentralVoip/`; `auditoria-voip-main.zip` + 2 patches == `auditoria-voip/` |
+| Do zero com **um comando** | ambiente antigo estava morto (MiniStack com `Exited (137)`): containers removidos, tfstate guardado em `../backup-tfstate/2026-11-25-antes-correcoes/`. `docker compose up -d --build` → 126 recursos, 7 serviços, "== pronto". Rodar de novo: 0 adicionados (os 9 "changed" são o diff de security group do MiniStack, abaixo) |
+| SIP + RTP (`teste_sip_audio.py`) | tudo certo com as novas regras de origem SIP: 2 chamadas simultâneas, uma em cada nó, 50/50 e 20/20 pacotes |
+| Fanout | as duas chamadas do teste SIP: o mesmo `messageId` processado pela Auditoria (item + inbox) e pelo Ramal (sessão + estatísticas) |
+| `./demo/todos.sh` | **11/11 roteiros, 43 verificações** (F1 ramal e mídia, F2, F3 pelo tópico, F4, F5 chamadas e nó, F6, F7 ramal e mídia, F8 com as 3 réplicas trabalhando: 8/10/12) |
+| `./demo/t01.sh` (novo) | ok: pendência gravada no commit, central morta, ramal de volta → sessão liberada em 1 s pelo sweep da `central-sip` (tentativa 2), evento consumido pelo ramal, chamada seguinte completa |
+
+### Comportamentos novos descobertos
+
+- **`localhost` no Alpine resolve primeiro para IPv6**, onde o MiniStack não escuta: o script do container do Terraform usa `127.0.0.1` para esperar o ramal (o provider AWS, em Go, tenta os dois e funcionava).
+- **`estado.sh` quebrava no Python 3.12** (`\"` dentro de f-string, inclusive na linha antiga das sessões do ramal): trocado por formatação `%`.
+- **O MiniStack não confere a policy da fila no fanout** (com `AUTH` desligado toda entrega do SNS passa). A queue policy com `aws:SourceArn` foi declarada mesmo assim: na AWS real, sem ela o SNS não entrega.
+
+## Multi-AZ, Ramal sob demanda, security groups mínimos e conversa sem limite (2026-11-25)
+
+Pedidos: *"o serviço de Ramal sobe com base na necessidade: entraram 2 pessoas querendo se falar sobe uma, entrou uma terceira sobe outra"*, *"pode colocar tudo que for possível no MiniStack como multi-AZ"*, *"as conversas funcionam infinitamente até serem encerradas por um dos lados"* e *"security groups com permissão mínima"*.
+
+| O quê | Como ficou | Conferido |
+|---|---|---|
+| **Ramal sob demanda** | o MiniStack 1.5.43 não tem Application Auto Scaling (não existe o serviço no código dele), então a Central escala: o worker `RamalScaler` conta as chamadas em andamento a cada 2 s e chama `ecs:UpdateService` no serviço do Ramal. Uma réplica por conversa, de 1 a 3 (`ramal_scaling` no tfvars), sobe na hora e desce 60 s depois de a demanda cair. Uma réplica da Central decide por vez (`pg_try_advisory_lock`). Mínimo 1: o Ramal autoriza antes de tocar e uma JVM fria não cabe no prazo de 3 s. IAM da Central: só `DescribeServices`/`UpdateService` nesse serviço | `./demo/escala-ramal.sh`: 3 conversas → 1, 2, 3 réplicas; 66 s depois de desligar, volta a 1; chamada seguinte completa. Teste `RamalScalerTests` (6 casos) |
+| Escala sem perder chamada | o MiniStack põe a task no target group do ALB quando o container sobe (`lastStatus = RUNNING`, sem health check), antes de a JVM escutar. A Central repete o `POST /sessions` em 502/504 ou conexão recusada (até 5 vezes, idempotente pelo `callId`); recusa de negócio e o 503 do F1 não são repetidos | F1 continua `media_failure`; F5 com o Ramal escalando para 3 passou |
+| **Multi-AZ** | NAT Gateway por zona e tabela de rotas privada por zona (`nat_gateway_per_az`); RDS `multi_az = true` (`db_multi_az`); `media-1` na subnet privada da zona A e `media-2` na da zona B; `central` e `auditoria` com 2 réplicas (o consumer já tinha 2) | `aws ec2 describe-nat-gateways` (um por subnet pública), `rds describe-db-instances` → `MultiAZ: True`, subnets dos serviços ECS |
+| **Security groups mínimos** | entrada já era só de quem chama. A saída "tudo para 0.0.0.0/0" virou: 443 para as APIs da AWS (pelo NAT); 5432 só para o security group do banco; a porta do serviço chamado só para o security group dele (central → ramal 8080, central → controle dos nós); UDP só para a rede dos ramais (entrada SIP e nós de mídia); 4566 para o MiniStack só com `use_ministack`. O banco não tem regra de saída | `terraform plan`: 23 regras novas, 6 removidas. SG do Ramal: entrada 8080 só da central e da central-sip; saída 5432 (RDS), 443 e 4566 |
+| **Conversa sem limite de tempo** | o proxy SIP apagava da memória qualquer diálogo com mais de 12 h, mesmo atendido (depois disso o BYE não seria mais encaminhado). Agora a limpeza só pega diálogo nunca atendido com mais de 1 h. O nó de mídia só recolhe sessão sem nenhum pacote (RTP ou RTCP) por 90 s, o que não acontece numa conversa, nem em espera | testes da Central 34/34 |
+
+No MiniStack os security groups, os NATs e o Multi-AZ do RDS existem como configuração (ele não simula roteamento nem failover); na AWS real (`use_ministack = false`) o mesmo Terraform cria tudo de verdade.
+
+### Testes desta rodada
+
+| O quê | Resultado |
+|---|---|
+| Central | **34/34** (6 novos: réplicas do Ramal pela demanda) |
+| Do zero com um comando | `docker compose run --rm terraform destroy` (126 destruídos) + `docker compose up -d --build`: 130 recursos; com os security groups mínimos, **147** |
+| SIP + RTP | tudo certo, um nó em cada zona |
+| `./demo/todos.sh` (13 roteiros: F1–F8, `t01.sh`, `escala-ramal.sh`) | 12 de 13 na primeira passada. O F2 falhou por erro do script, não do sistema: a mensagem foi reentregue em 30 s e reconhecida como `duplicate` (está no log), mas o `logs_since` devolvia falha com `pipefail` quando a última réplica listada não tinha linhas novas. Corrigido em `demo/lib.sh`; o F2 repetido passou (reentrega em 49 s, um efeito só). F8 dividiu 9/10/11; no F5 as 10 chamadas ficaram 5 em cada nó |
+
 ## Pendente com o usuário
 
-1. **Softphones de verdade (MicroSIP/Linphone).** O modo `lan_ip` foi validado com SIP + RTP gerados por script na própria máquina, apontando para o IP da LAN; falta registrar um MicroSIP/Linphone de verdade. Passo a passo em `SUBIR.md`.
-2. **Windows.** Os passos do `SUBIR.md` para Windows (Docker Desktop e WSL com rede espelhada) seguem a documentação, mas não foram executados num Windows.
-3. **Commit.** Nada foi commitado.
+1. **Softphones de verdade (MicroSIP/Linphone).** O modo `lan_ip` foi validado com SIP + RTP gerados por script na própria máquina, apontando para o IP da LAN; falta registrar um MicroSIP/Linphone de verdade (`LAN_IP=<ip> docker compose up -d`). As regras novas de origem (INVITE do IP do registro; BYE/CANCEL só dos participantes) passaram no teste automático, mas não foram vistas com um softphone real.
+2. **Windows.** Os passos do `SUBIR.md` para Windows seguem a documentação, mas não foram executados num Windows. O comando único (`docker compose up -d --build`) não depende mais de Terraform instalado.
+3. **Commit / repositório público.** Nada foi commitado. O pipeline `.github/workflows/ci.yml` só roda depois que o código estiver no GitHub.
+4. **Não feito** (fica como limite declarado): autenticação SIP (Digest), migração de áudio de conversa em curso, autoescala dos consumidores pela fila (o Ramal escala pela demanda de chamadas), OpenTelemetry, duas versões do contrato coexistindo, índice por data na Auditoria.
 
 ## Estado atual
 
-O ambiente está **no ar**, recriado do zero hoje: MiniStack, Postgres do "RDS" e as 7 tasks (`central`, `central-sip`, `media-1`, `media-2`, `ramal`, `auditoria`, `auditoria-consumer`) em `awsvpc`, com os botões de falha desligados (`demo = {}`). Também fica rodando o container de apoio `voip-demo-tools` (usado pelos scripts de `demo/`). O estado antigo do Terraform ficou em `../backup-tfstate/` (pode apagar). Para derrubar:
+O ambiente está **no ar**, recriado do zero hoje pelo `docker compose up -d --build`: MiniStack, Postgres do "RDS" e os 7 serviços ECS (2× `central`, `central-sip`, `media-1` na zona A, `media-2` na zona B, `ramal` de 1 a 3 réplicas, 2× `auditoria`, 2× `auditoria-consumer`) em `awsvpc`, com os botões de falha desligados (`demo = {}`). Também fica o container de apoio `voip-demo-tools` (scripts de `demo/`). Para derrubar:
 ```bash
-cd infra-terraform
-terraform destroy -auto-approve
+docker compose run --rm terraform destroy -auto-approve
 docker compose down -v
 docker rm -f voip-demo-tools
 ```

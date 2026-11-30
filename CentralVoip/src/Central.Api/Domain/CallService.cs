@@ -35,7 +35,8 @@ public sealed class CallService(
     /// <param name="audio">true = a chamada ganha uma sessão num nó de mídia (se AUDIO_RELAY_ENABLED). As chamadas SIP pedem.</param>
     public async Task<string> RequestCallAsync(string caller, string callee, bool audio, CancellationToken ct)
     {
-        var callId = $"call-{DateTime.UtcNow:yyyyMMdd}-{Guid.NewGuid().ToString("N")[..8]}";
+        // UUID inteiro (128 bits): o prefixo com a data só ajuda a ler; a unicidade vem do UUID
+        var callId = $"call-{DateTime.UtcNow:yyyyMMdd}-{Guid.NewGuid():N}";
         await using var conn = await ds.OpenConnectionAsync(ct);
         await conn.ExecuteAsync("""
             INSERT INTO calls (call_id, caller, callee, status, correlation_id, started_at, audio)
@@ -66,21 +67,20 @@ public sealed class CallService(
     public Task<Transition> RejectAsync(string callId, CancellationToken ct) =>
         CompleteAsync(callId, [CallStatus.Ringing], CallOutcome.Rejected, ct);
 
-    /// <summary>BYE: atendida → answered; ainda tocando (cancelada pelo chamador) → missed.</summary>
-    public async Task<Transition> HangupAsync(string callId, CancellationToken ct)
-    {
-        var call = await GetAsync(callId, ct);
-        if (call is null) return Transition.NotFound;
-        var outcome = call.Status == CallStatus.InCall ? CallOutcome.Answered : CallOutcome.Missed;
-        return await CompleteAsync(callId, [CallStatus.InCall, CallStatus.Ringing], outcome, ct);
-    }
+    /// <summary>
+    /// BYE: atendida → answered; ainda tocando (cancelada pelo chamador) → missed. O resultado é decidido
+    /// DENTRO da transação, com a linha travada: um answer que commitou antes do BYE nunca vira missed.
+    /// </summary>
+    public Task<Transition> HangupAsync(string callId, CancellationToken ct) =>
+        CompleteAsync(callId, [CallStatus.InCall, CallStatus.Ringing], outcome: null, ct);
 
     // ---------- Encerramento normal: libera ramais + grava evento na outbox, tudo na mesma transação ----------
 
-    public async Task<Transition> CompleteAsync(string callId, string[] fromStatuses, string outcome, CancellationToken ct)
+    /// <param name="outcome">null = decidido com a linha travada (in_call → answered, ringing → missed).</param>
+    public async Task<Transition> CompleteAsync(string callId, string[] fromStatuses, string? outcome, CancellationToken ct)
     {
-        string? mediaToRelease = null;
-        string? audioToRelease = null;
+        bool releaseRamal;
+        string? audioToRelease;
         await using (var conn = await ds.OpenConnectionAsync(ct))
         await using (var tx = await conn.BeginTransactionAsync(ct))
         {
@@ -89,9 +89,12 @@ public sealed class CallService(
             if (call is null) return Transition.NotFound;
             if (!fromStatuses.Contains(call.Status)) return Transition.Conflict;
 
+            outcome ??= call.Status == CallStatus.InCall ? CallOutcome.Answered : CallOutcome.Missed;
             call.Status = CallStatus.Completed;
             call.Outcome = outcome;
-            call.EndedAt = DateTime.UtcNow;
+            // Mesmo relógio de started_at/answered_at (o do banco), lido DEPOIS do lock: endedAt nunca fica antes
+            // de um answeredAt que commitou enquanto esperávamos a linha (senão o evento sairia "venenoso").
+            call.EndedAt = await conn.ExecuteScalarAsync<DateTime>("SELECT clock_timestamp()", transaction: tx);
             // 'missed'/'rejected' nunca têm answeredAt (contrato); só mantemos se atendida.
             if (outcome != CallOutcome.Answered) call.AnsweredAt = null;
 
@@ -102,17 +105,20 @@ public sealed class CallService(
                 """, call, tx);
             await ReleaseExtensionsAsync(conn, tx, callId);
 
+            // Intenção durável de liberar as reservas remotas, no MESMO commit do encerramento: se o processo
+            // cair logo depois do commit, o sweep (de qualquer réplica) refaz a liberação.
+            releaseRamal = call.MediaSessionId is not null;
+            audioToRelease = call.AudioNodeUrl;
+            await RecordReleasesAsync(conn, tx, callId, releaseRamal, audioToRelease);
+
             var (messageId, body) = EventFactory.CallCompleted(call);
             await conn.ExecuteAsync(
                 "INSERT INTO outbox (message_id, type, body) VALUES (@messageId, 'call.completed', @body)",
                 new { messageId, body }, tx);
             await tx.CommitAsync(ct);
-            mediaToRelease = call.MediaSessionId is null ? null : callId;
-            audioToRelease = call.AudioNodeUrl;
         }
 
-        if (mediaToRelease is not null) await TryReleaseMediaAsync(mediaToRelease);
-        if (audioToRelease is not null) await TryReleaseAudioAsync(audioToRelease, callId, $"chamada encerrada ({outcome})");
+        await ReleaseNowAsync(callId, releaseRamal, audioToRelease, $"chamada encerrada ({outcome})");
         log.LogInformation("Chamada {CallId} encerrada: {Outcome}", callId, outcome);
         return Transition.Ok;
     }
@@ -133,11 +139,13 @@ public sealed class CallService(
             if (updated.Count == 0) return false; // já tratada por outra réplica/etapa
             audioToRelease = updated[0];
             await ReleaseExtensionsAsync(conn, tx, callId);
+            // Sempre compensa o ramal: a abertura pode ter acontecido mesmo sem resposta (F7); o DELETE é idempotente
+            // e, se chegar antes da abertura, deixa a marca que faz o ramal recusá-la.
+            await RecordReleasesAsync(conn, tx, callId, releaseRamal: true, audioToRelease);
             await tx.CommitAsync(ct);
         }
 
-        await TryReleaseMediaAsync(callId);
-        if (audioToRelease is not null) await TryReleaseAudioAsync(audioToRelease, callId, $"chamada falhou ({reason})");
+        await ReleaseNowAsync(callId, releaseRamal: true, audioToRelease, $"chamada falhou ({reason})");
         log.LogWarning("Chamada {CallId} falhou ({Reason}); ramais liberados (compensação)", callId, reason);
         return true;
     }
@@ -287,33 +295,68 @@ public sealed class CallService(
     private static async Task<bool> ExistsAsync(NpgsqlConnection conn, string callId) =>
         await conn.ExecuteScalarAsync<int>("SELECT count(*) FROM calls WHERE call_id = @callId", new { callId }) > 0;
 
-    private async Task TryReleaseMediaAsync(string callId)
+    /// <summary>
+    /// Grava, na transação de quem encerra/compensa, o que precisa ser liberado fora da Central. A primeira
+    /// tentativa é feita logo depois do commit (ReleaseNowAsync); next_attempt_at dá a ela uma folga antes
+    /// de o sweep assumir, o que só acontece se este processo cair ou a liberação falhar.
+    /// </summary>
+    private static async Task RecordReleasesAsync(
+        NpgsqlConnection conn, NpgsqlTransaction tx, string callId, bool releaseRamal, string? audioControlUrl)
     {
-        try { await media.ReleaseSessionAsync(callId, CancellationToken.None); }
-        catch (Exception ex) { await EnqueueReleaseAsync(callId, "ramal", null, ex); }
+        if (releaseRamal)
+            await conn.ExecuteAsync("""
+                INSERT INTO pending_releases (call_id, kind, target, next_attempt_at)
+                VALUES (@callId, 'ramal', NULL, now() + interval '15 seconds')
+                ON CONFLICT (call_id, kind) DO NOTHING
+                """, new { callId }, tx);
+        if (audioControlUrl is not null)
+            await conn.ExecuteAsync("""
+                INSERT INTO pending_releases (call_id, kind, target, next_attempt_at)
+                VALUES (@callId, 'audio', @audioControlUrl, now() + interval '15 seconds')
+                ON CONFLICT (call_id, kind) DO UPDATE SET target = EXCLUDED.target
+                """, new { callId, audioControlUrl }, tx);
     }
 
-    /// <summary>Liberação que falhou vira pendência: o sweep tenta de novo até o serviço voltar.</summary>
-    private async Task EnqueueReleaseAsync(string callId, string kind, string? target, Exception error)
+    /// <summary>Primeira tentativa das liberações registradas: deu certo, apaga a pendência; falhou, agenda o sweep.</summary>
+    private async Task ReleaseNowAsync(string callId, bool releaseRamal, string? audioControlUrl, string reason)
     {
-        log.LogWarning("Falha ao liberar a sessão ({Kind}) da chamada {CallId} ({Error}); nova tentativa automática",
-            kind, callId, error.Message);
+        if (releaseRamal)
+            await ReleaseAndSettleAsync(callId, "ramal", () => media.ReleaseSessionAsync(callId, CancellationToken.None));
+        if (audioControlUrl is not null)
+            await ReleaseAndSettleAsync(callId, "audio", () => audio.ReleaseAsync(audioControlUrl, callId, reason, CancellationToken.None));
+    }
+
+    private async Task ReleaseAndSettleAsync(string callId, string kind, Func<Task> release)
+    {
+        try
+        {
+            await release();
+        }
+        catch (Exception ex)
+        {
+            log.LogWarning("Falha ao liberar a sessão ({Kind}) da chamada {CallId} ({Error}); nova tentativa automática",
+                kind, callId, ex.Message);
+            await TryDbAsync(callId, kind, """
+                UPDATE pending_releases SET next_attempt_at = now() + interval '2 seconds', last_error = @error
+                WHERE call_id = @callId AND kind = @kind
+                """, new { callId, kind, error = ex.Message });
+            return;
+        }
+        await TryDbAsync(callId, kind, "DELETE FROM pending_releases WHERE call_id = @callId AND kind = @kind", new { callId, kind });
+    }
+
+    // Banco fora logo depois do commit: a pendência continua gravada e o sweep refaz (a liberação é idempotente).
+    private async Task TryDbAsync(string callId, string kind, string sql, object args)
+    {
         try
         {
             await using var conn = await ds.OpenConnectionAsync();
-            await conn.ExecuteAsync("""
-                INSERT INTO pending_releases (call_id, kind, target, last_error, next_attempt_at)
-                VALUES (@callId, @kind, @target, @message, now() + interval '2 seconds')
-                ON CONFLICT (call_id, kind) DO UPDATE SET target = EXCLUDED.target, last_error = EXCLUDED.last_error
-                """, new { callId, kind, target, message = error.Message });
+            await conn.ExecuteAsync(sql, args);
         }
-        catch (Exception ex) { log.LogError(ex, "Não consegui registrar a liberação pendente ({Kind}) da chamada {CallId}", kind, callId); }
-    }
-
-    // Se o DELETE falhar, vira pendência (e, de qualquer forma, o nó libera a sessão sozinho após IDLE_TIMEOUT_SECONDS sem áudio).
-    private async Task TryReleaseAudioAsync(string controlUrl, string callId, string reason)
-    {
-        try { await audio.ReleaseAsync(controlUrl, callId, reason, CancellationToken.None); }
-        catch (Exception ex) { await EnqueueReleaseAsync(callId, "audio", controlUrl, ex); }
+        catch (Exception ex)
+        {
+            log.LogWarning("Não consegui atualizar a liberação pendente ({Kind}) da chamada {CallId} ({Error}); o sweep resolve",
+                kind, callId, ex.Message);
+        }
     }
 }
