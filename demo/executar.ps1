@@ -9,7 +9,7 @@
 #>
 param(
     [Parameter(Position = 0)]
-    [ValidateSet('estado', 'todos', 'restaurar', 'f1', 'f2', 'f3', 'f4', 'f5', 'f6', 'f7', 'f8', 't01', 'escala-ramal')]
+    [ValidateSet('estado', 'todos', 'restaurar', 'f1', 'f2', 'f3', 'f4', 'f5', 'f6', 'f7', 'f8', 'escala-ramal')]
     [string] $Cenario,
     [Parameter(Position = 1)]
     [string] $Argumento,
@@ -63,7 +63,7 @@ if ($Verificar) {
 }
 
 if (-not $Cenario) {
-    Write-Error 'Informe um cenario (estado, todos, f1...f8, t01, escala-ramal, restaurar) ou -Verificar.'
+    Write-Error 'Informe um cenario (estado, todos, f1...f8, escala-ramal, restaurar) ou -Verificar.'
     exit 2
 }
 

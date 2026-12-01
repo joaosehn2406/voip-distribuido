@@ -1,5 +1,0 @@
-services:
-  api:
-    ports: !reset []
-  ministack:
-    ports: !reset []

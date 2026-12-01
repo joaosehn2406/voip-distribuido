@@ -1,6 +1,6 @@
 ﻿# Central VoIP (C# / ASP.NET Core)
 
-Serviço **Central** do trabalho final de Sistemas Distribuídos (FURB), um sistema de ramais estilo TeamSpeak. Este repositório contém só a Central; a Auditoria e os demais serviços ficam em repositórios próprios. Visão geral e contrato dos eventos: [docs/CONTEXTO.md](docs/CONTEXTO.md). Roteiro dos cenários de falha: [docs/DEMO.md](docs/DEMO.md).
+Serviço **Central** do trabalho final de Sistemas Distribuídos (FURB), um sistema de ramais estilo TeamSpeak. Este repositório contém só a Central; a Auditoria e os demais serviços ficam em repositórios próprios.
 
 ```
 MicroSIP ◄── SIP/UDP ──► Central (C#) ── outbox ──► SQS (MiniStack) ──► Auditoria (outro repositório)
