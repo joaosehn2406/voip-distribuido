@@ -86,7 +86,7 @@ if ($Argumento) {
         default { $false }
     }
     if (-not $valido) {
-        Write-Error "Argumento '$Argumento' nao valido para '$Cenario'. Consulte tutorial.md."
+        Write-Error "Argumento '$Argumento' nao valido para '$Cenario'."
         exit 2
     }
 }

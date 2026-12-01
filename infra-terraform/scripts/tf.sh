@@ -33,4 +33,4 @@ until wget -q -O /dev/null http://127.0.0.1:4566/_alb/voip-local-ramal/health 2>
   if [ "$i" -ge 90 ]; then echo "ramal ainda não respondeu (veja docker ps / docker logs); siga com ./demo/estado.sh"; exit 0; fi
   sleep 2
 done
-echo "== pronto: 7 serviços ECS no ar. Confira com ./demo/estado.sh; teste SIP+áudio e F1-F8 no SUBIR.md"
+echo "== pronto: 7 serviços ECS no ar. Confira com ./demo/estado.sh; cenários F1-F8 em demo/"
