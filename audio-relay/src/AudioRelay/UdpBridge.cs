@@ -9,8 +9,8 @@ namespace AudioRelay;
 ///
 /// Cada perna "trava" no endereço do primeiro pacote que recebe. O MicroSIP usa RTP simétrico (envia do
 /// mesmo endereço em que recebe), então o relay descobre os dois lados sozinho, inclusive atrás de NAT,
-/// sem precisar ler o SDP. Se o endereço travado ficar calado por um tempo (relatch), outro pode assumir
-/// (ex.: o softphone trocou de porta num re-INVITE). Pacotes de terceiros são descartados.
+/// sem precisar ler o SDP. Se o endereço travado ficar calado por um tempo (relatch), outra porta do MESMO IP
+/// pode assumir (ex.: o softphone trocou de porta num re-INVITE). Pacotes de outros IPs são descartados.
 /// </summary>
 public sealed class UdpBridge : IDisposable
 {
@@ -90,7 +90,8 @@ public sealed class UdpBridge : IDisposable
             var now = Environment.TickCount64;
             lock (from.Gate)
             {
-                if (from.Peer is null || (!from.Peer.Equals(r.RemoteEndPoint) && now - from.LastSeenMs > _relatchMs))
+                if (from.Peer is null || (!from.Peer.Equals(r.RemoteEndPoint) && from.Peer.Address.Equals(r.RemoteEndPoint.Address)
+                                          && now - from.LastSeenMs > _relatchMs))
                 {
                     var before = from.Peer;
                     from.Peer = r.RemoteEndPoint;

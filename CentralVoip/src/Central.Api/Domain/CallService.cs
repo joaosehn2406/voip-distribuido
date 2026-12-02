@@ -118,7 +118,7 @@ public sealed class CallService(
             await tx.CommitAsync(ct);
         }
 
-        await ReleaseNowAsync(callId, releaseRamal, audioToRelease, $"chamada encerrada ({outcome})");
+        _ = ReleaseNowAsync(callId, releaseRamal, audioToRelease, $"chamada encerrada ({outcome})");
         log.LogInformation("Chamada {CallId} encerrada: {Outcome}", callId, outcome);
         return Transition.Ok;
     }
@@ -145,7 +145,7 @@ public sealed class CallService(
             await tx.CommitAsync(ct);
         }
 
-        await ReleaseNowAsync(callId, releaseRamal: true, audioToRelease, $"chamada falhou ({reason})");
+        _ = ReleaseNowAsync(callId, releaseRamal: true, audioToRelease, $"chamada falhou ({reason})");
         log.LogWarning("Chamada {CallId} falhou ({Reason}); ramais liberados (compensação)", callId, reason);
         return true;
     }
@@ -220,22 +220,30 @@ public sealed class CallService(
             """, new { callId, endpoint.Node, endpoint.ControlUrl, endpoint.Host, endpoint.PortA, endpoint.PortB }) == 1;
     }
 
-    /// <summary>Chamadas tocando além do prazo viram 'missed'; 'connecting' esquecidas (worker morreu — F2) são compensadas.</summary>
+    /// <summary>
+    /// Chamadas tocando além do prazo viram 'missed'; 'requested'/'connecting' esquecidas (worker fora ou morreu — F2)
+    /// são compensadas; conversas com mais de 1 h viram 'answered' (BYE perdido, softphone travou, central-sip
+    /// reiniciou): os ramais não ficam presos e o evento call.completed sai.
+    /// </summary>
     public async Task<int> SweepAsync(CancellationToken ct)
     {
         await using var conn = await ds.OpenConnectionAsync(ct);
         var ringing = (await conn.QueryAsync<string>(
             "SELECT call_id FROM calls WHERE status = 'ringing' AND ring_deadline < now() LIMIT 20")).ToList();
-        var stale = (await conn.QueryAsync<string>("""
-            SELECT call_id FROM calls WHERE status = 'connecting'
+        var stale = (await conn.QueryAsync<(string CallId, string Status)>("""
+            SELECT call_id, status FROM calls WHERE status IN ('requested','connecting')
               AND updated_at < now() - make_interval(secs => @secs) LIMIT 20
             """, new { secs = (double)options.ConnectingStaleSeconds })).ToList();
+        var abandoned = (await conn.QueryAsync<string>(
+            "SELECT call_id FROM calls WHERE status = 'in_call' AND answered_at < now() - interval '1 hour' LIMIT 20")).ToList();
 
         var done = 0;
         foreach (var id in ringing)
             if (await CompleteAsync(id, [CallStatus.Ringing], CallOutcome.Missed, ct) == Transition.Ok) done++;
-        foreach (var id in stale)
-            if (await FailAsync(id, "connecting_timeout", [CallStatus.Connecting], ct)) done++;
+        foreach (var (id, status) in stale)
+            if (await FailAsync(id, status == CallStatus.Requested ? "setup_timeout" : "connecting_timeout", [status], ct)) done++;
+        foreach (var id in abandoned)
+            if (await CompleteAsync(id, [CallStatus.InCall], CallOutcome.Answered, ct) == Transition.Ok) done++;
         return done + await RetryPendingReleasesAsync(ct);
     }
 
@@ -317,7 +325,10 @@ public sealed class CallService(
                 """, new { callId, audioControlUrl }, tx);
     }
 
-    /// <summary>Primeira tentativa das liberações registradas: deu certo, apaga a pendência; falhou, agenda o sweep.</summary>
+    /// <summary>
+    /// Primeira tentativa das liberações registradas, em segundo plano (um ramal ou nó fora do ar não segura o sweep
+    /// nem a resposta da API): deu certo, apaga a pendência; falhou, agenda o sweep. Nunca lança.
+    /// </summary>
     private async Task ReleaseNowAsync(string callId, bool releaseRamal, string? audioControlUrl, string reason)
     {
         if (releaseRamal)

@@ -80,13 +80,6 @@ class CallRepository
     end
   end
 
-  # Usado pelos testes e pela inspeção: os messageIds que produziram o efeito desta chamada.
-  def message_ids(call_id)
-    item = client.get_item(table_name: table_name, key: { "call_id" => call_id }, consistent_read: true,
-      projection_expression: "message_ids").item
-    item ? item.fetch("message_ids", Set.new).to_a.sort : []
-  end
-
   def find(call_id)
     return nil if call_id.to_s.empty? || call_id.to_s.bytesize > CallCompletedProcessor::MAX_CALL_ID_BYTES
 

@@ -14,7 +14,11 @@ public interface IMediaClient
     Task ReleaseSessionAsync(string callId, CancellationToken ct);
 }
 
-public sealed class MediaUnavailableException(string message) : Exception(message);
+/// <param name="reason">Motivo gravado na chamada (failure_reason); o proxy SIP o traduz no código de erro.</param>
+public sealed class MediaUnavailableException(string message, string reason = "media_failure") : Exception(message)
+{
+    public string Reason => reason;
+}
 
 public sealed class SimulatedMediaClient(CentralOptions options, ILogger<SimulatedMediaClient> log) : IMediaClient
 {

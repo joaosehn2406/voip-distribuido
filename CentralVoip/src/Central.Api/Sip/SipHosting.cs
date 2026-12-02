@@ -30,6 +30,8 @@ public sealed class SipCallsAdapter(CallService svc) : ISipCalls
     public Task AnsweredAsync(string callId, CancellationToken ct) => svc.AnswerAsync(callId, ct);
     public Task RejectedAsync(string callId, CancellationToken ct) => svc.RejectAsync(callId, ct);
     public Task HangupAsync(string callId, CancellationToken ct) => svc.HangupAsync(callId, ct);
+    public Task AbortAsync(string callId, string reason, CancellationToken ct) =>
+        svc.FailAsync(callId, reason, [CallStatus.Requested, CallStatus.Connecting, CallStatus.Ringing], ct);
 }
 
 public sealed class SipHostedService(CentralOptions options, ISipCalls calls, ILoggerFactory loggers) : IHostedService

@@ -9,16 +9,15 @@ Trabalho final de Sistemas Distribuídos (FURB). Telefonia de ramais seguindo o 
 | `docker-compose.yml` | sistema inteiro: MiniStack + build das 4 imagens + Terraform (projeto compose `voip`) |
 | `infra-terraform/` | Terraform (VPC, ECS, SNS + SQS por assinante, DynamoDB, RDS com 2 databases, IAM, Cloud Map, ALB emulado, nós de mídia em `media.tf`, botões de falha em `demo.tf`) + `docker-compose.yml` só do MiniStack (mesmo projeto `voip`) |
 | `audio-relay/` | nó de mídia (C#): relay RTP com várias sessões, API de controle e heartbeat |
-| `CentralVoip/` | Central (C#/.NET 10), com os 4 patches de `central-patch/` aplicados |
-| `central-patch/` | patches da Central sobre o `CentralVoip-main.zip`: ramal, áudio, nós de mídia, `defesa-correcoes` |
-| `auditoria-voip/` | Auditoria (Rails), com `auditoria-patch/dynamodb.patch` + `defesa-correcoes.patch` aplicados |
+| `CentralVoip/` | Central (C#/.NET 10) |
+| `auditoria-voip/` | Auditoria (Rails) |
 | `ramal-service/` | serviço de Ramal (Java 21 / Spring Boot 3.5) |
 | `demo/` | scripts dos cenários de falha (`f1.sh` … `f8.sh`, `estado.sh`, `restaurar.sh`, `todos.sh`) |
 
 ## Regras
 
 - **Nunca** rode nada contra a AWS real: `use_ministack = true` sempre, e nenhuma credencial AWS de verdade.
-- Mudanças na Central e na Auditoria: proponha e espere o usuário aprovar. Depois de aprovadas, regenere o último patch (`central-patch/defesa-correcoes.patch` / `auditoria-patch/defesa-correcoes.patch`) e confira que zip original + patches == pasta.
+- Mudanças na Central e na Auditoria: proponha e espere o usuário aprovar.
 - Em `infra-terraform/`, `audio-relay/`, `ramal-service/` e `demo/` pode corrigir à vontade.
 - Não comite nem envie nada para o GitHub sem o usuário pedir.
 - **Não pare o container `ministack`** (`docker stop`): ele derruba as tasks e o Postgres do RDS e o estado não volta inteiro. Para simular broker fora, use `docker network disconnect` (ver `demo/f6.sh`). Se parar, recrie do zero.
@@ -27,7 +26,7 @@ Trabalho final de Sistemas Distribuídos (FURB). Telefonia de ramais seguindo o 
 ## Validar rapidamente
 
 ```bash
-docker compose up -d --build && docker compose logs -f terraform       # 126 recursos, ~2 min, termina em "== pronto"
+docker compose up -d --build && docker compose logs -f terraform       # 147 recursos, ~2 min, termina em "== pronto"
 ./demo/estado.sh                                                      # 7 serviços, 2 nós com heartbeat, filas e consumidores
 ./demo/todos.sh                                                       # F1–F8, placar no fim
 ```

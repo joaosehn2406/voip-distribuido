@@ -100,9 +100,11 @@ resource "aws_secretsmanager_secret_version" "db" {
   # Campos avulsos + os dois formatos de conexão usados pelos serviços:
   #   npgsql -> Central (C#)   : DATABASE_CONNECTION_STRING
   #   url    -> genérico        : postgres://usuario:senha@host:5432/banco
+  # Pool de até 20 por processo (o padrão do Npgsql é 100): 3 Centrais x 20 + 3 ramais x 10 cabem nas 97
+  # conexões do RDS, e uma rajada de pedidos (F5) espera na fila do pool em vez de estourar o banco.
   secret_string = jsonencode(merge(local.db_connection[each.key], {
     npgsql = format(
-      "Host=%s;Port=%s;Database=%s;Username=%s;Password=%s",
+      "Host=%s;Port=%s;Database=%s;Username=%s;Password=%s;Maximum Pool Size=20",
       local.db_connection[each.key].host,
       local.db_connection[each.key].port,
       local.db_connection[each.key].dbname,

@@ -4,7 +4,6 @@ WORKDIR /src
 COPY pom.xml .
 RUN mvn -B -q dependency:go-offline
 COPY src ./src
-# Testes unitários rodam no build (contrato do evento): imagem só sai se passarem
 RUN mvn -B -q package
 
 # --- runtime ---

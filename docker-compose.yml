@@ -53,7 +53,7 @@ services:
     restart: "no"
 
   ramal-image:
-    build: ramal-service          # roda os testes JUnit no build
+    build: ramal-service
     image: ramal:latest
     entrypoint: ["true"]
     restart: "no"

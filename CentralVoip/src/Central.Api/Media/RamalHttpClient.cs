@@ -60,8 +60,16 @@ public sealed class RamalHttpClient(IHttpClientFactory httpFactory, ILogger<Rama
                 }
 
                 var detail = await response.Content.ReadAsStringAsync(ct);
+                // Recusa de negócio vira o motivo da falha: o chamador recebe 404/403/486 em vez de 503.
+                var reason = response.StatusCode switch
+                {
+                    HttpStatusCode.NotFound => "extension_not_found",
+                    HttpStatusCode.Forbidden => "extension_blocked",
+                    HttpStatusCode.Conflict => "extension_busy",
+                    _ => "media_failure",
+                };
                 throw new MediaUnavailableException(
-                    $"Ramal recusou a chamada {callId} ({(int)response.StatusCode}): {detail}");
+                    $"Ramal recusou a chamada {callId} ({(int)response.StatusCode}): {detail}", reason);
             }
         }
     }

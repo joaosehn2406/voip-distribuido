@@ -71,7 +71,7 @@ public sealed class OutboxPublisher(
         {
             await PublishAsync(row, ct);
             await conn.ExecuteAsync(
-                "UPDATE outbox SET published_at = now(), attempts = attempts + 1 WHERE message_id = @MessageId", row, tx);
+                "UPDATE outbox SET published_at = now() WHERE message_id = @MessageId", row, tx);
             log.LogInformation("Evento {MessageId} publicado", row.MessageId);
         }
         await tx.CommitAsync(ct);

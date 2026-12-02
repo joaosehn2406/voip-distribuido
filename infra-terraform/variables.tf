@@ -46,7 +46,7 @@ variable "lan_ip" {
   description = <<-EOT
     IP desta máquina na rede dos softphones (ex.: 192.168.0.10). Definido, a entrada SIP (sip_entry_service) e os
     nós de mídia vão para network_mode = "host" e anunciam este IP no SIP e no SDP, e os MicroSIP/Linphone da rede
-    conseguem ligar. null = tudo em awsvpc (IPs da rede do Docker; bom para os testes automáticos).
+    conseguem ligar. null = tudo em awsvpc (IPs da rede do Docker; bom para os cenários de demo/).
   EOT
   type        = string
   default     = null

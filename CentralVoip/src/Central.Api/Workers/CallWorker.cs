@@ -86,7 +86,8 @@ public sealed class CallWorker(
         catch (Exception ex)
         {
             log.LogWarning(ex, "Falha da mídia na chamada {CallId}", call.CallId);
-            await calls.FailAsync(call.CallId, "media_failure", [CallStatus.Connecting], CancellationToken.None);
+            var reason = ex is MediaUnavailableException m ? m.Reason : "media_failure";
+            await calls.FailAsync(call.CallId, reason, [CallStatus.Connecting], CancellationToken.None);
         }
     }
 

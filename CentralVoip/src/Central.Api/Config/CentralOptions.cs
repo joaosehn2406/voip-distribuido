@@ -5,7 +5,7 @@ namespace Central.Api.Config;
 /// <summary>Toda a configuração vem de variáveis de ambiente (exigência do enunciado).</summary>
 public sealed class CentralOptions
 {
-    public string ConnectionString { get; init; } = "Host=localhost;Port=5432;Database=central;Username=central;Password=central";
+    public string ConnectionString { get; init; } = "";
 
     // SQS / MiniStack
     public string AwsRegion { get; init; } = "us-east-1";
@@ -67,7 +67,9 @@ public sealed class CentralOptions
         var d = new CentralOptions();
         return new CentralOptions
         {
-            ConnectionString = Env("DATABASE_CONNECTION_STRING") ?? d.ConnectionString,
+            // Sem senha padrão: faltou a variável, a Central não sobe (em vez de tentar central/central)
+            ConnectionString = Env("DATABASE_CONNECTION_STRING")
+                ?? throw new InvalidOperationException("DATABASE_CONNECTION_STRING é obrigatória"),
             AwsRegion = Env("AWS_REGION") ?? d.AwsRegion,
             AwsEndpointUrl = Env("AWS_ENDPOINT_URL"),
             SqsQueueUrl = Env("SQS_QUEUE_URL"),

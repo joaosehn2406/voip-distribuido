@@ -55,8 +55,7 @@ public static class Schema
             type         text NOT NULL,
             body         text NOT NULL,
             created_at   timestamptz NOT NULL DEFAULT now(),
-            published_at timestamptz,
-            attempts     int NOT NULL DEFAULT 0
+            published_at timestamptz
         );
         CREATE INDEX IF NOT EXISTS ix_outbox_pending ON outbox (created_at) WHERE published_at IS NULL;
         """;

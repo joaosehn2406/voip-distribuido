@@ -24,7 +24,7 @@ class SqsConsumer
     until @stopping
       begin
         @health&.cycle
-        messages = @client.receive_message(queue_url: @queue_url, max_number_of_messages: 1,
+        messages = @client.receive_message(queue_url: @queue_url, max_number_of_messages: 10,
           wait_time_seconds: 20, visibility_timeout: @visibility_timeout).messages
         @health&.queue_success
         failures = 0

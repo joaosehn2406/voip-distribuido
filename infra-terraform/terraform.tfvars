@@ -92,16 +92,13 @@ services = {
     database     = "central"
     database_env = { DATABASE_CONNECTION_STRING = "npgsql" }
 
-    # Com o patch de integração, a Central autoriza cada chamada no serviço de ramal
+    # A Central autoriza cada chamada no serviço de ramal (falhas simuladas: CHAOS_* no ramal)
     service_url_env = { RAMAL_SERVICE_URL = "ramal" }
 
     environment = {
       SIP_ENABLED          = "false"
       MEDIA_TIMEOUT_MS     = "3000" # prazo para o ramal responder; passou disso, compensa (F7)
       RING_TIMEOUT_SECONDS = "30"
-      # Só valem sem o patch (mídia simulada). Com o ramal, use CHAOS_* nele.
-      MEDIA_LATENCY_MS   = "200"
-      MEDIA_FAILURE_RATE = "0"
     }
 
     # bash explícito: o /bin/sh da imagem não abre /dev/tcp
@@ -142,8 +139,6 @@ services = {
       SIP_SETUP_TIMEOUT_MS = "10000"     # ramal (3 s) + nó de mídia (3 s) cabem antes do 503
       MEDIA_TIMEOUT_MS     = "3000"
       RING_TIMEOUT_SECONDS = "30"
-      MEDIA_LATENCY_MS     = "200" # só sem o patch
-      MEDIA_FAILURE_RATE   = "0"   # só sem o patch
     }
 
     health_check = {
