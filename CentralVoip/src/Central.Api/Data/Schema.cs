@@ -3,7 +3,6 @@ using Npgsql;
 
 namespace Central.Api.Data;
 
-/// <summary>Criação idempotente do schema (banco exclusivo da Central).</summary>
 public static class Schema
 {
     private const string Sql = """
@@ -31,7 +30,6 @@ public static class Schema
         );
         CREATE INDEX IF NOT EXISTS ix_calls_status ON calls (status, started_at);
 
-        -- Áudio: sessão da chamada num nó de mídia (bancos antigos ganham as colunas aqui)
         ALTER TABLE calls ADD COLUMN IF NOT EXISTS audio          boolean NOT NULL DEFAULT false;
         ALTER TABLE calls ADD COLUMN IF NOT EXISTS audio_node     text;
         ALTER TABLE calls ADD COLUMN IF NOT EXISTS audio_node_url text;
@@ -39,7 +37,6 @@ public static class Schema
         ALTER TABLE calls ADD COLUMN IF NOT EXISTS audio_port_a   int;
         ALTER TABLE calls ADD COLUMN IF NOT EXISTS audio_port_b   int;
 
-        -- Compensações que falharam (ramal ou nó de mídia fora do ar no fim da chamada): o sweep tenta de novo
         CREATE TABLE IF NOT EXISTS pending_releases (
             call_id         text NOT NULL,
             kind            text NOT NULL CHECK (kind IN ('ramal','audio')),
@@ -63,7 +60,6 @@ public static class Schema
     public static async Task EnsureAsync(NpgsqlDataSource ds, CancellationToken ct)
     {
         await using var conn = await ds.OpenConnectionAsync(ct);
-        // Várias réplicas podem subir juntas: serializa a criação do schema.
         await conn.ExecuteAsync("SELECT pg_advisory_lock(727001)");
         try { await conn.ExecuteAsync(Sql); }
         finally { await conn.ExecuteAsync("SELECT pg_advisory_unlock(727001)"); }

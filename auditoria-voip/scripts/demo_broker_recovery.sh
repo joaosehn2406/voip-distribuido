@@ -11,7 +11,6 @@ trap cleanup EXIT
 sleep 25
 "${compose[@]}" logs consumer | grep -q 'SQS receive failed'
 "${compose[@]}" up -d --wait ministack
-# O MiniStack deste compose não guarda estado: fila e tabela são recriadas depois da volta
 "${compose[@]}" run --rm --no-deps aws-setup
 "${compose[@]}" run --rm --no-deps aws-setup bundle exec ruby scripts/local_sqs.rb publish
 for attempt in $(seq 1 45); do

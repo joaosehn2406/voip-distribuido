@@ -1,6 +1,4 @@
 #!/usr/bin/env bash
-# F2 — Serviço morre no meio: docker kill no consumidor da Auditoria durante o processamento.
-# O consumer grava o efeito (upsert em chamadas) e segura a confirmação (DEMO_DELAY_SECONDS) para dar tempo do kill.
 source "$(dirname "$0")/lib.sh"
 preparar
 A=1003 B=1004

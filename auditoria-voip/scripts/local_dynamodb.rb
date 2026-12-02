@@ -1,6 +1,5 @@
 require_relative "local_sqs_support"
 
-# Tabela das chamadas no MiniStack (no ECS quem cria é o Terraform).
 client = LocalDynamoDB.client
 name = ENV.fetch("DYNAMODB_CALLS_TABLE", "chamadas")
 inbox = ENV.fetch("DYNAMODB_INBOX_TABLE", "auditoria-mensagens")

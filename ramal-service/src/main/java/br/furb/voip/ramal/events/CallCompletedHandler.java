@@ -62,7 +62,6 @@ public class CallCompletedHandler {
         return Result.PROCESSED;
     }
 
-    // Contadores comutativos: aplicar os eventos em qualquer ordem dá o mesmo resultado
     private void count(String number, boolean made, CallCompletedEvent event) {
         jdbc.sql("""
                 INSERT INTO extension_stats AS s (number, calls_made, calls_received, answered, missed, rejected,

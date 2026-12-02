@@ -3,15 +3,6 @@ using System.Net.Sockets;
 
 namespace AudioRelay;
 
-/// <summary>
-/// Repassa datagramas entre duas pernas: o que chega na perna A sai pela perna B, para o endereço que
-/// falou com B, e vice-versa.
-///
-/// Cada perna "trava" no endereço do primeiro pacote que recebe. O MicroSIP usa RTP simétrico (envia do
-/// mesmo endereço em que recebe), então o relay descobre os dois lados sozinho, inclusive atrás de NAT,
-/// sem precisar ler o SDP. Se o endereço travado ficar calado por um tempo (relatch), outra porta do MESMO IP
-/// pode assumir (ex.: o softphone trocou de porta num re-INVITE). Pacotes de outros IPs são descartados.
-/// </summary>
 public sealed class UdpBridge : IDisposable
 {
     public sealed class Leg
@@ -54,7 +45,6 @@ public sealed class UdpBridge : IDisposable
     public Leg A { get; }
     public Leg B { get; }
 
-    /// <summary>Environment.TickCount64 do último pacote recebido em qualquer perna.</summary>
     public long LastActivityMs => Interlocked.Read(ref _lastActivityMs);
 
     public UdpBridge(string name, IPEndPoint bindA, IPEndPoint bindB, TimeSpan relatch, Action<string> log)
@@ -85,7 +75,7 @@ public sealed class UdpBridge : IDisposable
             try { r = await from.Socket.ReceiveAsync(ct); }
             catch (OperationCanceledException) { return; }
             catch (ObjectDisposedException) { return; }
-            catch (SocketException) { continue; } // ICMP "port unreachable" de um envio anterior
+            catch (SocketException) { continue; }
 
             var now = Environment.TickCount64;
             lock (from.Gate)
@@ -112,7 +102,7 @@ public sealed class UdpBridge : IDisposable
 
             IPEndPoint? target;
             lock (to.Gate) target = to.Peer;
-            if (target is null) continue; // o outro lado ainda não falou: não há para onde mandar
+            if (target is null) continue;
 
             try
             {

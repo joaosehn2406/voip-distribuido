@@ -51,20 +51,16 @@ public class SessionService {
 
     @Transactional
     public OpenResult open(String callId, String caller, String callee) {
-        // 1. Trava os dois ramais em ordem fixa: duas chamadas concorrentes nunca se travam (sem deadlock)
         String first = caller.compareTo(callee) <= 0 ? caller : callee;
         String second = first.equals(caller) ? callee : caller;
         Optional<LockedExtension> firstRow = lockExtension(first);
         Optional<LockedExtension> secondRow = lockExtension(second);
 
-        // 2. Mesma chamada de novo? Devolve a sessão existente, ou recusa se já foi compensada
-        //    ou se a mesma chave chegou com outros participantes (não é repetição, é outro pedido)
         Optional<CallSession> existing = findForUpdate(callId);
         if (existing.isPresent()) {
             return reuse(existing.get(), caller, callee);
         }
 
-        // 3. Regras do cadastro
         LockedExtension a = firstRow.orElseThrow(() -> notFound(first));
         LockedExtension b = secondRow.orElseThrow(() -> notFound(second));
         for (LockedExtension ext : List.of(a, b)) {
@@ -79,7 +75,6 @@ public class SessionService {
             }
         }
 
-        // 4. Reserva. ON CONFLICT cobre uma compensação que entrou entre o passo 2 e aqui.
         int inserted = jdbc.sql("""
                 INSERT INTO call_sessions (call_id, caller, callee, status, opened_at)
                 VALUES (:callId, :caller, :callee, 'open', now())

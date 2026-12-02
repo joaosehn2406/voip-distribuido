@@ -6,18 +6,9 @@ using System.Text.RegularExpressions;
 
 namespace AudioRelay;
 
-/// <summary>
-/// Rotas da API de controle do nó. Separadas do transporte HTTP para dar para testar sem socket.
-///   PUT    /sessions/{callId}  abre (ou devolve) a sessão: 201 / 200 com host e portas; 503 sem portas livres;
-///                              410 se o pedido chegou depois do X-Request-Deadline (a Central já desistiu dele)
-///   DELETE /sessions/{callId}  libera (idempotente): 204
-///   GET    /health             200
-///   GET    /stats              portas livres e sessões
-/// </summary>
 public sealed partial class ControlApi(
     string nodeId, string host, SessionManager sessions, Func<DateTimeOffset>? clock = null, Action<string>? log = null)
 {
-    /// <summary>Unix ms até quando a Central espera a resposta do PUT.</summary>
     public const string DeadlineHeader = "X-Request-Deadline";
 
     [GeneratedRegex(@"^[A-Za-z0-9._:-]{1,128}$")]
@@ -37,8 +28,6 @@ public sealed partial class ControlApi(
             switch (method)
             {
                 case "PUT":
-                    // Pedido que ficou parado (nó congelado, fila do TCP) e chegou depois de a Central desistir:
-                    // abrir a sessão agora criaria uma sessão órfã. Mesma ideia da resposta tardia do ramal (F7).
                     if (headers is not null && headers.TryGetValue(DeadlineHeader, out var raw) &&
                         long.TryParse(raw, out var deadlineMs) && _clock().ToUnixTimeMilliseconds() is var nowMs && nowMs > deadlineMs)
                     {
@@ -74,10 +63,6 @@ public sealed partial class ControlApi(
     }
 }
 
-/// <summary>
-/// HTTP/1.1 mínimo sobre TcpListener (uma requisição por conexão): o nó não precisa do ASP.NET para
-/// quatro rotas. O corpo da requisição é ignorado (nenhuma rota usa), mas é lido para a conexão fechar limpa.
-/// </summary>
 public sealed class ControlServer(
     IPAddress bind, int port, Func<string, string, IReadOnlyDictionary<string, string>, (int Code, object? Body)> handler)
     : IDisposable
@@ -136,7 +121,6 @@ public sealed class ControlServer(
         }
     }
 
-    /// <summary>Lê até o fim dos cabeçalhos. extra = bytes do corpo que vieram junto.</summary>
     private static async Task<(string? Method, string Path, IReadOnlyDictionary<string, string> Headers, int ContentLength, int Extra)>
         ReadHeadAsync(NetworkStream stream, CancellationToken ct)
     {

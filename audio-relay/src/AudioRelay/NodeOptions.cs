@@ -5,48 +5,33 @@ using System.Net.Sockets;
 
 namespace AudioRelay;
 
-/// <summary>Configuração do nó de mídia, toda por variável de ambiente (o Terraform preenche).</summary>
 public sealed record NodeOptions
 {
-    /// <summary>Cada sessão (chamada) usa 4 portas UDP: RTP e RTCP da perna A, RTP e RTCP da perna B.</summary>
     public const int PortsPerSession = 4;
 
-    /// <summary>Nome do nó (chave na tabela media-nodes): media-1, media-2...</summary>
     public string NodeId { get; init; } = "media-1";
 
     public IPAddress Bind { get; init; } = IPAddress.Any;
 
-    /// <summary>Faixa UDP do nó. media-1: 10000-10039, media-2: 10100-10139 (10 chamadas cada).</summary>
     public int PortMin { get; init; } = 10000;
     public int PortMax { get; init; } = 10039;
 
-    /// <summary>
-    /// Porta TCP da API de controle (/sessions, /health, /stats). Padrão: o mesmo número de PortMin
-    /// (TCP e UDP não disputam porta), para dois nós no mesmo host não colidirem.
-    /// </summary>
     public int ControlPort { get; init; } = 10000;
 
-    /// <summary>Endereço que os ramais (RTP) e a Central (controle) alcançam. null = IP da interface do container.</summary>
     public string? AdvertiseHost { get; init; }
 
-    /// <summary>Tabela DynamoDB onde o nó publica o heartbeat.</summary>
     public string NodesTable { get; init; } = "media-nodes";
 
-    /// <summary>Intervalo do heartbeat. Zero desliga (nó isolado, sem DynamoDB).</summary>
     public TimeSpan HeartbeatInterval { get; init; } = TimeSpan.FromSeconds(5);
 
-    /// <summary>expires_at = agora + isto (TTL do DynamoDB apaga nós mortos).</summary>
     public TimeSpan HeartbeatTtl { get; init; } = TimeSpan.FromSeconds(30);
 
-    /// <summary>Sessão sem nenhum pacote por este tempo é liberada sozinha (Central caiu, DELETE perdido).</summary>
     public TimeSpan IdleTimeout { get; init; } = TimeSpan.FromSeconds(90);
 
-    /// <summary>Se o endereço travado de uma perna ficar calado por este tempo, outro endereço pode assumir.</summary>
     public TimeSpan Relatch { get; init; } = TimeSpan.FromSeconds(5);
 
     public string AwsRegion { get; init; } = "us-east-1";
 
-    /// <summary>MiniStack: o ECS dele injeta AWS_ENDPOINT_URL. Na AWS fica vazio e vale o endpoint padrão.</summary>
     public string? AwsEndpointUrl { get; init; }
 
     public int Slots => (PortMax - PortMin + 1) / PortsPerSession;
@@ -87,7 +72,6 @@ public sealed record NodeOptions
             throw new ArgumentException($"A faixa {PortMin}-{PortMax} precisa de pelo menos {PortsPerSession} portas");
     }
 
-    /// <summary>IPv4 da primeira interface ativa que não é loopback nem link-local (a ENI da task no awsvpc).</summary>
     public static string DetectHost()
     {
         var ip = NetworkInterface.GetAllNetworkInterfaces()

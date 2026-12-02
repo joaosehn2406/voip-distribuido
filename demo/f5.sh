@@ -1,7 +1,4 @@
 #!/usr/bin/env bash
-# F5 — Corrida pelo recurso: 100 requisições simultâneas para 10 unidades.
-#   ./demo/f5.sh        100 chamadas simultâneas (ramais 3001-3100) para 10 ramais de destino (2001-2010)
-#   ./demo/f5.sh no     100 pedidos simultâneos de sessão no media-1, que tem 10 slots (40 portas / 4)
 source "$(dirname "$0")/lib.sh"
 preparar
 

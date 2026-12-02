@@ -1,14 +1,4 @@
-# Evento call.completed: publicado UMA vez e consumido por DOIS serviços (fanout).
-#
-#   Central --(outbox)--> SNS chamadas-encerradas --+--> SQS chamadas-encerradas        --> Auditoria (upsert no DynamoDB chamadas)
-#                                                   +--> SQS ramal-chamadas-encerradas  --> Ramal (libera a sessão + estatísticas)
-#
-# Cada assinante tem a sua fila (cópia própria de cada evento, ritmo e falhas independentes) e a sua DLQ.
-# Raw delivery: o corpo da mensagem SQS é o próprio envelope call.completed, sem o embrulho do SNS.
-# Visibilidade 120 s e DLQ após 5 recebimentos, como os dois serviços combinaram.
-
 locals {
-  # assinante => nome da fila. A da Auditoria mantém o nome antigo (scripts e documentação usam).
   event_subscribers = {
     auditoria = var.events_queue_name
     ramal     = "ramal-${var.events_queue_name}"
@@ -23,7 +13,7 @@ resource "aws_sqs_queue" "events_dlq" {
   for_each = local.event_subscribers
 
   name                      = "${each.value}-dlq"
-  message_retention_seconds = 1209600 # 14 dias
+  message_retention_seconds = 1209600
   sqs_managed_sse_enabled   = true
 }
 
@@ -32,8 +22,8 @@ resource "aws_sqs_queue" "events" {
 
   name                       = each.value
   visibility_timeout_seconds = var.events_visibility_timeout
-  message_retention_seconds  = 345600 # 4 dias
-  receive_wait_time_seconds  = 20     # long polling (os consumidores já pedem 20 s)
+  message_retention_seconds  = 345600
+  receive_wait_time_seconds  = 20
   sqs_managed_sse_enabled    = true
 
   redrive_policy = jsonencode({
@@ -53,7 +43,6 @@ resource "aws_sqs_queue_redrive_allow_policy" "events_dlq" {
   })
 }
 
-# Só o tópico pode entregar na fila (na AWS real, sem isto o SNS não consegue publicar nela)
 data "aws_iam_policy_document" "events_queue" {
   for_each = local.event_subscribers
 
@@ -93,7 +82,6 @@ resource "aws_sns_topic_subscription" "events" {
   depends_on = [aws_sqs_queue_policy.events]
 }
 
-# Ambientes criados antes do fanout tinham uma fila só (a da Auditoria): o Terraform a reaproveita.
 moved {
   from = aws_sqs_queue.events
   to   = aws_sqs_queue.events["auditoria"]

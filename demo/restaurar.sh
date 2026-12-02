@@ -1,9 +1,6 @@
 #!/usr/bin/env bash
-# Volta tudo ao normal depois de um ensaio: MiniStack e nós no ar, botões de falha desligados (mantém o lan_ip),
-# chamadas penduradas encerradas.   ./demo/restaurar.sh [--limpar-dlq]
 source "$(dirname "$0")/lib.sh"
 docker start ministack >/dev/null 2>&1
-# F6 interrompido: o MiniStack pode ter ficado fora da rede sip-local
 if [ -z "$(ministack_ip)" ]; then
   IP=$(cat /tmp/voip-demo-ministack-ip 2>/dev/null)
   reconectar_ministack "$IP" || { falha "MiniStack nao voltou a rede sip-local"; fim; }

@@ -40,7 +40,6 @@ function Wait-CallStatus($callId, [string[]] $until, $timeoutSec = 20) {
 }
 
 function Send-ParallelCalls($pairs) {
-    # Dispara todas as requisições ao mesmo tempo (HttpClient assíncrono; funciona no PowerShell 5.1 e 7).
     $client = [System.Net.Http.HttpClient]::new()
     $tasks = foreach ($p in $pairs) {
         $json = @{ caller = "$($p.Caller)"; callee = "$($p.Callee)" } | ConvertTo-Json -Compress
@@ -75,15 +74,12 @@ switch ($Scenario) {
         Write-Host 'Confira o evento publicado: .\scripts\demo.ps1 state'
     }
     'call' {
-        # Uma chamada avulsa (ramais 1001->2001), útil para F1/F2/F7 com a dependência alterada.
         Register-Extensions 1001, 2001
         $id = (Invoke-Api POST '/calls' @{ caller = '1001'; callee = '2001' }).callId
         Write-Host $id
         (Wait-CallStatus $id 'ringing', 'failed' 30) | Format-List
     }
     'race' {
-        # F5: 100 chamadas simultâneas para 10 destinos (recurso escasso = ramal de destino).
-        # 100 chamadores distintos (1001..1100); chamador i liga para o destino 2001 + (i mod 10).
         $callees = 2001..2010
         $callers = 1001..1100
         Register-Extensions ($callees + $callers)
@@ -94,9 +90,8 @@ switch ($Scenario) {
         Invoke-Sql "SELECT callee, count(*) FILTER (WHERE status='ringing') AS tocando FROM calls WHERE callee::int BETWEEN 2001 AND 2010 GROUP BY callee ORDER BY callee;"
     }
     'load' {
-        # F8: N chamadas entre pares distintos; depois veja qual réplica processou cada uma nos logs.
         $n = $Count
-        $a = 1001..(1000 + $n); $b = 2001..(2000 + $n)   # como no diagrama: 1001-1040 chamam 2001-2040
+        $a = 1001..(1000 + $n); $b = 2001..(2000 + $n)
         Register-Extensions ($a + $b)
         $pairs = foreach ($i in 0..($n - 1)) { @{ Caller = $a[$i]; Callee = $b[$i] } }
         $ids = Send-ParallelCalls $pairs
@@ -110,11 +105,9 @@ switch ($Scenario) {
         Invoke-Sql "SELECT count(*) FILTER (WHERE published_at IS NULL) AS pendentes, count(*) FILTER (WHERE published_at IS NOT NULL) AS publicadas FROM outbox;"
     }
     'duplicate' {
-        # F3: republica o MESMO messageId 5x na fila (exercita a idempotência do consumidor da Auditoria).
         docker compose run --rm --no-deps --entrypoint sh sqs-setup -c 'U=$(aws sqs get-queue-url --queue-name call-completed --query QueueUrl --output text); B=$(cat /contracts/call.completed.v1.example.json); for i in 1 2 3 4 5; do aws sqs send-message --queue-url "$U" --message-body "$B" >/dev/null && echo "publicada $i"; done'
     }
     'poison' {
-        # F4: payload inválido (a Auditoria deve tentar N vezes e mandar para a DLQ).
         docker compose run --rm --no-deps --entrypoint sh sqs-setup -c 'U=$(aws sqs get-queue-url --queue-name call-completed --query QueueUrl --output text); aws sqs send-message --queue-url "$U" --message-body "{\"invalido\":true}"'
     }
 }

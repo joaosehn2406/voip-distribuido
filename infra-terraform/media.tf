@@ -1,19 +1,8 @@
-# Nós de mídia (media-1, media-2): relays RTP persistentes, um serviço ECS cada, com a sua faixa de portas UDP.
-#
-#   Central SIP ──Scan──► DynamoDB media-nodes ◄──heartbeat 5 s── media-1 (UDP 10000-10039)
-#        │                                     ◄──heartbeat 5 s── media-2 (UDP 10100-10139)
-#        └──PUT /sessions/{callId}──► nó com mais portas livres ──► SDP reescrito ──► RTP dos ramais passa pelo nó
-#
-# Cada chamada ocupa 4 portas do nó (RTP + RTCP de cada perna): 40 portas = 10 chamadas por nó.
-# A API de controle escuta em TCP na primeira porta da faixa (10000 / 10100), então dois nós no mesmo host
-# (network_mode = "host") não colidem. O código é o do audio-relay/ (C#).
-
 locals {
   media_enabled    = var.media.enabled
   media_nodes      = local.media_enabled ? var.media.nodes : {}
   media_allocators = local.media_enabled ? toset(var.media.allocators) : toset([])
 
-  # O que cada serviço em media.allocators recebe (a Central: escolhe o nó e abre/fecha as sessões)
   media_env = local.media_enabled ? {
     AUDIO_RELAY_ENABLED      = "true"
     AUDIO_NODES_TABLE        = aws_dynamodb_table.media_nodes.name
@@ -23,7 +12,6 @@ locals {
 
   media_client_cidrs = distinct(concat([var.vpc_cidr], var.media.client_cidrs))
 
-  # lan_ip definido: os nós vão para o modo host e anunciam o IP da máquina no SDP
   media_network_mode = var.lan_ip != null ? "host" : var.media.network_mode
   media_public_host  = var.lan_ip != null ? var.lan_ip : var.media.public_host
 }
@@ -41,10 +29,6 @@ resource "terraform_data" "validate_media" {
   }
 }
 
-########################################
-# Rede: RTP/RTCP dos ramais e API de controle para a Central
-########################################
-
 resource "aws_security_group" "media" {
   count = local.media_enabled ? 1 : 0
 
@@ -55,8 +39,6 @@ resource "aws_security_group" "media" {
   tags = { Name = "${local.name}-media" }
 }
 
-# Saída mínima dos nós: HTTPS (heartbeat no DynamoDB, logs), RTP/RTCP só para a rede dos ramais
-# e, no ambiente local, o MiniStack
 resource "aws_vpc_security_group_egress_rule" "media_https" {
   count = local.media_enabled ? 1 : 0
 
@@ -118,10 +100,6 @@ resource "aws_vpc_security_group_ingress_rule" "media_control" {
   to_port                      = local.media_nodes[each.value.node].port_min
 }
 
-########################################
-# Permissão do nó: só escreve o próprio heartbeat (item com node_id = nome do nó)
-########################################
-
 data "aws_iam_policy_document" "media_node" {
   for_each = local.media_nodes
 
@@ -130,7 +108,6 @@ data "aws_iam_policy_document" "media_node" {
     actions   = ["dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:DeleteItem"]
     resources = [aws_dynamodb_table.media_nodes.arn]
 
-    # A chave de partição de toda escrita precisa ser o próprio nó: o media-1 não sobrescreve o media-2
     condition {
       test     = "ForAllValues:StringEquals"
       variable = "dynamodb:LeadingKeys"
@@ -138,10 +115,6 @@ data "aws_iam_policy_document" "media_node" {
     }
   }
 }
-
-########################################
-# Um serviço ECS por nó
-########################################
 
 module "media" {
   source   = "./modules/ecs-service"
@@ -152,7 +125,6 @@ module "media" {
   aws_region  = var.aws_region
 
   cluster_arn = aws_ecs_cluster.this.arn
-  # Um nó por AZ (media-1 na primeira, media-2 na segunda): uma AZ fora deixa o outro nó atendendo
   subnet_ids         = [aws_subnet.private[index(keys(local.media_nodes), each.key) % length(aws_subnet.private)].id]
   security_group_id  = aws_security_group.media[0].id
   execution_role_arn = aws_iam_role.execution.arn
@@ -165,12 +137,9 @@ module "media" {
   cpu_architecture = var.cpu_architecture
   stop_timeout     = 10
 
-  # Estado (sessões abertas) em memória e portas fixas: nunca duas tasks do mesmo nó ao mesmo tempo
   ministack_compat = var.use_ministack
   single_instance  = true
 
-  # Só a porta de controle (TCP). A faixa UDP é liberada pelo security group; no modo host o
-  # container já usa as portas do host direto.
   port_mappings = [{ container_port = each.value.port_min, protocol = "tcp" }]
 
   environment = merge(
@@ -185,7 +154,6 @@ module "media" {
       HEARTBEAT_SECONDS    = tostring(var.media.heartbeat_seconds)
       IDLE_TIMEOUT_SECONDS = tostring(var.media.idle_timeout_seconds)
     },
-    # Modo host: o endereço que os ramais alcançam (IP da máquina). Em awsvpc o nó usa o IP da própria task.
     local.media_public_host == null ? {} : { ADVERTISE_HOST = local.media_public_host },
   )
 

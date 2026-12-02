@@ -1,15 +1,10 @@
 #!/bin/sh
-# Terraform dentro do container do docker compose (serviço "terraform").
-#   up            init + apply (com LAN_IP, se definido) + espera o ramal responder. É o que o "docker compose up" roda.
-#   <outro>       repassado ao terraform (ex.: plan, output, apply -var 'demo={...}', destroy)
-# No fim devolve os arquivos do Terraform ao dono da pasta (o container roda como root).
 cd /infra || exit 1
 owner=$(stat -c %u:%g /infra)
 
 devolve() { chown "$owner" .terraform.lock.hcl terraform.tfstate terraform.tfstate.backup 2>/dev/null || true; }
 
 if [ "${1:-up}" != up ]; then
-  # Um volume novo ainda nao tem providers. Init e idempotente quando ja tem.
   terraform init -input=false -no-color >/tmp/init.log 2>&1 || { cat /tmp/init.log; exit 1; }
   terraform "$@"; rc=$?; devolve; exit $rc
 fi

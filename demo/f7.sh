@@ -1,7 +1,4 @@
 #!/usr/bin/env bash
-# F7 — Resposta tardia: a dependência responde depois do prazo e a Central compensa o resultado atrasado.
-#   ./demo/f7.sh          ramal com 5 s de latência (prazo da Central: 3 s)
-#   ./demo/f7.sh midia    nó de mídia congelado: o pedido de sessão chega depois do prazo e o nó o recusa
 source "$(dirname "$0")/lib.sh"
 preparar
 A=1001 B=1002

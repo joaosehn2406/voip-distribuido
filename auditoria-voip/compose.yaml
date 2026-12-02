@@ -9,7 +9,6 @@ services:
       timeout: 3s
       retries: 20
 
-  # Cria a fila (+ DLQ) e a tabela DynamoDB das chamadas no MiniStack
   aws-setup:
     build: .
     command: ["sh", "-c", "bundle exec ruby scripts/local_sqs.rb setup && bundle exec ruby scripts/local_dynamodb.rb setup"]

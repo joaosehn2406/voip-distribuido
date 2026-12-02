@@ -1,10 +1,3 @@
-# Só no MiniStack: um ALB interno por serviço chamado via HTTP (hoje, o ramal).
-#
-# Por quê: na AWS a Central acha o ramal pelo DNS do Cloud Map (ramal.voip.internal), de graça.
-# No MiniStack esse DNS não existe dentro dos containers, mas o ALB emulado encaminha de verdade
-# para as tasks do ECS (o MiniStack registra o IP de cada task no target group).
-# A Central chama http://ministack:4566/_alb/<nome-do-alb>/... e cai no container do ramal.
-
 resource "aws_lb" "internal" {
   for_each = var.use_ministack ? local.http_targets : toset([])
 

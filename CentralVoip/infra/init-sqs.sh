@@ -1,6 +1,4 @@
 #!/bin/sh
-# Cria a fila de eventos e a DLQ (nunca à mão). Idempotente.
-# Alinhar nomes e maxReceiveCount com o consumidor da Auditoria.
 set -e
 Q="${SQS_QUEUE_NAME:-call-completed}"
 

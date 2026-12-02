@@ -1,4 +1,3 @@
-# --- build ---
 FROM maven:3.9-eclipse-temurin-21 AS build
 WORKDIR /src
 COPY pom.xml .
@@ -6,7 +5,6 @@ RUN mvn -B -q dependency:go-offline
 COPY src ./src
 RUN mvn -B -q package
 
-# --- runtime ---
 FROM eclipse-temurin:21-jre
 WORKDIR /app
 RUN useradd --system --uid 10001 ramal
@@ -16,7 +14,6 @@ USER ramal
 ENV PORT=8080
 EXPOSE 8080
 
-# bash explícito: o /bin/sh da imagem (dash) não abre /dev/tcp
 HEALTHCHECK --interval=15s --timeout=5s --start-period=40s --retries=3 \
   CMD ["bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/${PORT} && printf 'GET /health HTTP/1.0\\r\\n\\r\\n' >&3 && head -n1 <&3 | grep -q 200"]
 

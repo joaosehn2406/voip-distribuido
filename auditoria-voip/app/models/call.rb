@@ -1,8 +1,5 @@
 require "time"
 
-# Chamada encerrada, como fica guardada na tabela DynamoDB "chamadas" (um item por call_id).
-# Os horários vão como texto ISO 8601 em UTC com 6 casas decimais: a ordem do texto é a ordem do tempo,
-# o que permite filtrar por intervalo direto no DynamoDB.
 class Call
   STATUSES = %w[answered missed rejected].freeze
   FIELDS = %i[call_id caller callee started_at answered_at ended_at duration_seconds status created_at updated_at].freeze
@@ -25,13 +22,12 @@ class Call
     attributes = FIELDS.to_h do |field|
       value = item[field.to_s]
       value = Time.iso8601(value).utc if value && TIME_FIELDS.include?(field)
-      value = Integer(value) if value && field == :duration_seconds # o SDK devolve números como BigDecimal
+      value = Integer(value) if value && field == :duration_seconds
       [field, value]
     end
     new(**attributes)
   end
 
-  # Só os dados da chamada; created_at e updated_at ficam com o repositório.
   def to_item
     { "call_id" => call_id, "caller" => caller, "callee" => callee,
       "started_at" => self.class.timestamp(started_at), "answered_at" => self.class.timestamp(answered_at),

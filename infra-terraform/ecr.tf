@@ -1,7 +1,3 @@
-# Um repositório por imagem (central e central-sip usam a mesma; auditoria e o consumer também).
-# No MiniStack você pode usar imagens locais (docker build -t central:latest ...)
-# definindo services.<nome>.image no terraform.tfvars.
-
 resource "aws_ecr_repository" "service" {
   for_each = local.repositories
 

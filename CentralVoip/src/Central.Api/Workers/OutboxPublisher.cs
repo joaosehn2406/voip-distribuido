@@ -8,12 +8,6 @@ using Npgsql;
 
 namespace Central.Api.Workers;
 
-/// <summary>
-/// Drena a outbox. Com SNS_TOPIC_ARN, cada evento é publicado UMA vez no tópico e o SNS entrega uma cópia
-/// para a fila de cada serviço interessado (Auditoria e Ramal); sem ele, vai direto para a fila SQS.
-/// At-least-once: se publicar e cair antes do commit, a mensagem sai de novo com o MESMO messageId
-/// (cada consumidor deduplica). Com o broker fora do ar, tenta de novo com backoff (R6, F6).
-/// </summary>
 public sealed class OutboxPublisher(
     NpgsqlDataSource ds, IAmazonSQS sqs, IAmazonSimpleNotificationService sns, CentralOptions options,
     ILogger<OutboxPublisher> log)
@@ -48,9 +42,9 @@ public sealed class OutboxPublisher(
             {
                 failures++;
                 var delay = TimeSpan.FromSeconds(Math.Min(30, Math.Pow(2, Math.Min(failures, 5))));
-                delay += TimeSpan.FromMilliseconds(Random.Shared.Next(0, 500)); // jitter
+                delay += TimeSpan.FromMilliseconds(Random.Shared.Next(0, 500));
                 log.LogWarning("Broker/banco indisponível ({Error}); nova tentativa em {Delay:N1}s", ex.Message, delay.TotalSeconds);
-                _queueUrl = null; // força resolver a fila de novo (pode ter sido recriada)
+                _queueUrl = null;
                 try { await Task.Delay(delay, ct); } catch (OperationCanceledException) { }
             }
         }
@@ -82,8 +76,6 @@ public sealed class OutboxPublisher(
     {
         if (options.SnsTopicArn is { } topic)
         {
-            // Uma publicação, N entregas: o SNS copia para a fila de cada assinante (raw delivery: o corpo da
-            // mensagem SQS é o envelope call.completed, sem embrulho do SNS).
             await sns.PublishAsync(new PublishRequest
             {
                 TopicArn = topic,

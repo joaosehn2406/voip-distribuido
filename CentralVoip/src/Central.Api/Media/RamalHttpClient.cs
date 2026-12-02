@@ -1,13 +1,6 @@
 using System.Net;
 namespace Central.Api.Media;
 
-/// <summary>
-/// Cliente do Serviço de Ramal (Java), usado no lugar da mídia simulada quando RAMAL_SERVICE_URL está definido.
-/// Abrir a sessão = o ramal autoriza e reserva a chamada (passo da saga).
-/// Liberar = compensação, idempotente.
-/// Qualquer recusa (ramal inexistente, bloqueado, ocupado) ou indisponibilidade vira MediaUnavailableException,
-/// e o CallWorker compensa exatamente como já fazia com a mídia simulada.
-/// </summary>
 public sealed class RamalHttpClient(IHttpClientFactory httpFactory, ILogger<RamalHttpClient> log) : IMediaClient
 {
     public const string HttpClientName = "ramal";
@@ -15,9 +8,6 @@ public sealed class RamalHttpClient(IHttpClientFactory httpFactory, ILogger<Rama
     public async Task<string> OpenSessionAsync(string callId, string caller, string callee, CancellationToken ct)
     {
         var http = httpFactory.CreateClient(HttpClientName);
-        // Réplica do Ramal ainda subindo (escala pela demanda) ou saindo: o balanceador responde 502/504 ou a
-        // conexão é recusada. POST /sessions é idempotente pelo callId, então repetir é seguro; a recusa de
-        // negócio (403/404/409) e a indisponibilidade simulada (503) não são repetidas.
         for (var attempt = 1; ; attempt++)
         {
             HttpResponseMessage response;
@@ -60,7 +50,6 @@ public sealed class RamalHttpClient(IHttpClientFactory httpFactory, ILogger<Rama
                 }
 
                 var detail = await response.Content.ReadAsStringAsync(ct);
-                // Recusa de negócio vira o motivo da falha: o chamador recebe 404/403/486 em vez de 503.
                 var reason = response.StatusCode switch
                 {
                     HttpStatusCode.NotFound => "extension_not_found",
@@ -80,7 +69,6 @@ public sealed class RamalHttpClient(IHttpClientFactory httpFactory, ILogger<Rama
     public async Task ReleaseSessionAsync(string callId, CancellationToken ct)
     {
         var http = httpFactory.CreateClient(HttpClientName);
-        // Compensação: prazo curto. Se o ramal estiver fora, a liberação vira pendência e o sweep tenta de novo.
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromSeconds(5));
         using var response = await http.DeleteAsync($"sessions/{Uri.EscapeDataString(callId)}", timeout.Token);

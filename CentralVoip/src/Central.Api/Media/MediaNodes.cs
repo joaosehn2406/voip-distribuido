@@ -5,19 +5,13 @@ using Central.Api.Config;
 
 namespace Central.Api.Media;
 
-/// <summary>Um nó de mídia (media-1, media-2...) como aparece no último heartbeat dele na tabela media-nodes.</summary>
-/// <param name="Host">Endereço que os ramais alcançam (vai no SDP).</param>
-/// <param name="ControlUrl">API de controle do nó (PUT/DELETE /sessions/{callId}).</param>
-/// <param name="LastHeartbeat">Segundos Unix do último heartbeat (o nó publica a cada 5 s).</param>
 public sealed record MediaNode(string NodeId, string Host, string ControlUrl, int FreePorts, int TotalPorts, long LastHeartbeat);
 
-/// <summary>Onde a Central descobre os nós de mídia vivos.</summary>
 public interface IMediaNodeDirectory
 {
     Task<IReadOnlyList<MediaNode>> ScanAsync(CancellationToken ct);
 }
 
-/// <summary>Scan na tabela media-nodes (DynamoDB). Poucos itens (um por nó): o Scan inteiro é barato.</summary>
 public sealed class DynamoMediaNodeDirectory(IAmazonDynamoDB ddb, CentralOptions opt) : IMediaNodeDirectory
 {
     public async Task<IReadOnlyList<MediaNode>> ScanAsync(CancellationToken ct)
@@ -39,7 +33,6 @@ public sealed class DynamoMediaNodeDirectory(IAmazonDynamoDB ddb, CentralOptions
         return nodes;
     }
 
-    /// <summary>Item incompleto (ex.: escrito à mão) é ignorado em vez de derrubar a chamada.</summary>
     public static MediaNode? TryParse(Dictionary<string, AttributeValue> item)
     {
         string? S(string k) => item.TryGetValue(k, out var v) && !string.IsNullOrEmpty(v.S) ? v.S : null;
@@ -54,15 +47,8 @@ public sealed class DynamoMediaNodeDirectory(IAmazonDynamoDB ddb, CentralOptions
 
 public static class MediaNodeSelector
 {
-    /// <summary>Uma chamada ocupa 4 portas no nó (RTP + RTCP de cada perna).</summary>
     public const int PortsPerCall = 4;
 
-    /// <summary>
-    /// Candidatos em ordem de preferência: só nós com heartbeat recente e espaço para uma chamada, do que tem
-    /// MAIS portas livres para o que tem menos (empate: nome do nó, para a escolha ser determinística).
-    /// Heartbeat "do futuro" além da mesma tolerância também é descartado: relógio errado no nó não pode
-    /// deixá-lo eternamente vivo.
-    /// </summary>
     public static IReadOnlyList<MediaNode> Rank(IEnumerable<MediaNode> nodes, DateTimeOffset now, TimeSpan stale)
     {
         var oldest = now.ToUnixTimeSeconds() - (long)stale.TotalSeconds;

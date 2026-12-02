@@ -1,6 +1,4 @@
 #!/usr/bin/env bash
-# Escala do Ramal pela demanda: uma réplica por conversa em andamento (de 1 a 3). A Central decide e muda o
-# desiredCount do serviço ECS do Ramal; quando as conversas acabam, depois de 60 s, volta para 1.
 source "$(dirname "$0")/lib.sh"
 preparar
 PARES=("1013 1014" "1015 1016" "1017 1018")

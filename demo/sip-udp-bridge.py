@@ -24,10 +24,7 @@ def from_central(client, upstream):
     while True:
         try:
             packet, _ = upstream.recvfrom(65535)
-            # Keep Record-Route and Via on the published port for ACK/BYE too.
             packet = packet.replace(PUBLIC_SIP, BRIDGE_SIP)
-            # The media nodes use 10000-10039 and 10100-10139 inside the VM.
-            # Windows reaches them through published UDP ports shifted by 1000.
             if b"\r\n\r\nv=0" in packet:
                 packet = re.sub(rb"(?m)^(m=audio |a=rtcp:)(10(?:0[0-3][0-9]|1[0-3][0-9]))(?=\s|$)",
                                 lambda m: m.group(1) + str(int(m.group(2)) + 1000).encode(), packet)

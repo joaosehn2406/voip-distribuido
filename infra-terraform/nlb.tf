@@ -1,21 +1,13 @@
-# Entrada SIP pela internet (AWS real): NLB público -> central-sip nas subnets privadas.
-# Só as portas de var.sip_nlb_ports são expostas; a API HTTP continua interna.
-# Porta com UDP e TCP vira um listener TCP_UDP (o NLB não aceita dois listeners na mesma porta).
-#
-# O áudio (RTP) passa pelos nós de mídia (media.tf), não pela Central nem por aqui.
-
 locals {
   sip_entry_ports = [
     for pm in try(var.services[var.sip_entry_service].port_mappings, []) : pm
     if contains(var.sip_nlb_ports, pm.container_port)
   ]
 
-  # { "5060" = ["UDP"] }
   sip_ports_protocols = {
     for pm in local.sip_entry_ports : tostring(pm.container_port) => upper(pm.protocol)...
   }
 
-  # { "5060" = "UDP" }
   sip_listeners = var.enable_sip_nlb ? {
     for port, protos in local.sip_ports_protocols :
     port => length(distinct(protos)) > 1 ? "TCP_UDP" : protos[0]
@@ -48,7 +40,6 @@ resource "aws_lb_target_group" "sip" {
   target_type = "ip"
   vpc_id      = aws_vpc.this.id
 
-  # Target group UDP exige health check TCP ou HTTP: usamos o /health HTTP da Central.
   health_check {
     protocol            = var.sip_nlb_health_check.protocol
     port                = tostring(var.sip_nlb_health_check.port)

@@ -1,5 +1,3 @@
-# Painel local para executar um roteiro de defesa por vez.
-# Abrir com: powershell.exe -STA -ExecutionPolicy Bypass -File .\demo\painel-falhas.ps1
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 

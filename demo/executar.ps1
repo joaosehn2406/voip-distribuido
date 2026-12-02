@@ -36,8 +36,6 @@ function Find-GitBash {
 try { $bash = Find-GitBash }
 catch { Write-Error $_; exit 2 }
 
-# Bash e as ferramentas Unix sao usadas apenas como interpretador dos roteiros.
-# Docker Desktop e AWS CLI continuam sendo executados no Windows.
 if ($Verificar) {
     $falhas = 0
     foreach ($comando in @('docker', 'aws')) {

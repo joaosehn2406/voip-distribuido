@@ -1,6 +1,4 @@
 #!/usr/bin/env bash
-# F8 — Escala horizontal: 3 réplicas do consumidor da Auditoria dividindo a fila.
-#   ./demo/f8.sh [chamadas]   (padrão 30)
 source "$(dirname "$0")/lib.sh"
 preparar
 N=${1:-30}

@@ -1,6 +1,4 @@
 #!/usr/bin/env bash
-# F3 — Mensagem duplicada: o mesmo evento (mesmo messageId) publicado 5 vezes NO TÓPICO.
-# O SNS entrega cada cópia às duas filas assinantes: os dois consumidores (Auditoria e Ramal) veem 5 entregas.
 source "$(dirname "$0")/lib.sh"
 preparar
 

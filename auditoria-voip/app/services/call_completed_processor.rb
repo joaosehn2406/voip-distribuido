@@ -42,7 +42,6 @@ class CallCompletedProcessor
     payload = @message["payload"]
     object!(payload, REQUIRED_PAYLOAD_KEYS, PAYLOAD_KEYS, "payload")
     %w[callId caller callee].each { |key| invalid!(key) unless payload[key].is_a?(String) && payload[key].match?(/\S/) }
-    # Mesmo limite da consulta GET /api/v1/calls/{call_id}: o que entra sempre pode ser lido depois
     invalid!("callId") if payload["callId"].bytesize > MAX_CALL_ID_BYTES
     invalid!("durationSeconds") unless payload["durationSeconds"].instance_of?(Integer) && (0..2_147_483_647).cover?(payload["durationSeconds"])
     invalid!("status") unless Call::STATUSES.include?(payload["status"])
@@ -88,7 +87,6 @@ class CallCompletedProcessor
     Digest::SHA256.hexdigest(JSON.generate(value))
   end
 
-  # Upsert na tabela DynamoDB (ver CallRepository): :processed, :duplicate ou Conflict.
   def persist!
     payload = @message["payload"]
     call = Call.new(call_id: payload["callId"], caller: payload["caller"], callee: payload["callee"],

@@ -2,19 +2,13 @@ using Central.Api.Config;
 
 namespace Central.Api.Media;
 
-/// <summary>
-/// Dependência lenta/instável (R5): abre a sessão de mídia entre os ramais.
-/// Hoje é simulada; pode ser trocada por um cliente HTTP do serviço de mídia real.
-/// </summary>
 public interface IMediaClient
 {
     Task<string> OpenSessionAsync(string callId, string caller, string callee, CancellationToken ct);
 
-    /// <summary>Idempotente: liberar uma sessão inexistente não é erro.</summary>
     Task ReleaseSessionAsync(string callId, CancellationToken ct);
 }
 
-/// <param name="reason">Motivo gravado na chamada (failure_reason); o proxy SIP o traduz no código de erro.</param>
 public sealed class MediaUnavailableException(string message, string reason = "media_failure") : Exception(message)
 {
     public string Reason => reason;

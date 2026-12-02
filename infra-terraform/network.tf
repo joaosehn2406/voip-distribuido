@@ -1,6 +1,3 @@
-# VPC com subnets públicas (NAT / NLB) e privadas (ECS + RDS).
-# No MiniStack isso tudo existe como metadado: ele não simula roteamento de pacotes.
-
 resource "aws_vpc" "this" {
   cidr_block           = var.vpc_cidr
   enable_dns_support   = true
@@ -42,8 +39,6 @@ resource "aws_subnet" "private" {
   }
 }
 
-# --- Rotas públicas ---
-
 resource "aws_route_table" "public" {
   vpc_id = aws_vpc.this.id
 
@@ -62,9 +57,6 @@ resource "aws_route_table_association" "public" {
   subnet_id      = aws_subnet.public[count.index].id
   route_table_id = aws_route_table.public.id
 }
-
-# --- NAT (saída das subnets privadas): um por AZ ---
-# As tasks não têm IP público e nada de fora chega nelas: só saem, pelo NAT da própria AZ.
 
 locals {
   nat_count = var.enable_nat_gateway ? (var.nat_gateway_per_az ? length(local.azs) : 1) : 0
@@ -87,8 +79,6 @@ resource "aws_nat_gateway" "this" {
 
   depends_on = [aws_internet_gateway.this]
 }
-
-# --- Rotas privadas: uma tabela por AZ ---
 
 resource "aws_route_table" "private" {
   count = length(local.azs)

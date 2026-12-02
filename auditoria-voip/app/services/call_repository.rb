@@ -1,19 +1,6 @@
 require "aws-sdk-dynamodb"
 require "set"
 
-# Tabela DynamoDB das chamadas encerradas (padrão "chamadas", chave call_id) + inbox das mensagens
-# processadas (padrão "auditoria-mensagens", chave message_id).
-#
-# Gravação = UMA transação DynamoDB (TransactWriteItems), tudo ou nada (R1):
-#   1. registra o messageId no inbox, só se ele é novo;
-#   2. grava os dados da chamada, só se o call_id é novo ou já tem exatamente o mesmo conteúdo
-#      (impressão digital), e acrescenta o messageId ao conjunto message_ids do item.
-# O efeito e a prova de que a mensagem foi processada nunca existem um sem o outro. Se a transação for
-# cancelada pela condição 1, a mensagem já foi processada: mesmo envelope = :duplicate (nada é reescrito,
-# nem updated_at), envelope diferente = Conflict. O inbox é global: o mesmo messageId em outra chamada
-# também é detectado.
-#
-# Configuração: DYNAMODB_CALLS_TABLE, DYNAMODB_INBOX_TABLE, AWS_REGION e, no MiniStack, DYNAMODB_ENDPOINT.
 class CallRepository
   class Conflict < StandardError; end
 
@@ -40,7 +27,6 @@ class CallRepository
     Aws::DynamoDB::Client.new(**client_options, **overrides)
   end
 
-  # Um cliente por configuração: na AWS as credenciais da task role são buscadas uma vez só.
   def self.client
     options = client_options
     CLIENT_LOCK.synchronize do
@@ -75,7 +61,7 @@ class CallRepository
       return outcome unless outcome == :retry
       raise if attempt >= MAX_ATTEMPTS
 
-      sleep(rand * 0.05 * attempt) # outra réplica mexendo no mesmo item ao mesmo tempo: tenta de novo
+      sleep(rand * 0.05 * attempt)
       retry
     end
   end
@@ -89,7 +75,6 @@ class CallRepository
     item && Call.from_item(item)
   end
 
-  # Scan com filtro no DynamoDB; quem chama ordena e pagina. started_from/started_to são Time.
   def list(caller: nil, callee: nil, status: nil, started_from: nil, started_to: nil)
     names = {}
     values = {}
@@ -145,7 +130,6 @@ class CallRepository
       condition_expression: condition, expression_attribute_names: names, expression_attribute_values: values }
   end
 
-  # Transação cancelada: decide pelo estado gravado (leitura forte), não pela ordem dos motivos.
   def cancelled_outcome(error, call, call_fingerprint, message_id, envelope_fingerprint)
     codes = Array(error.respond_to?(:cancellation_reasons) ? error.cancellation_reasons : nil).map { |r| r.respond_to?(:code) ? r.code : r[:code] }
     return :retry if codes.include?("TransactionConflict")
@@ -164,7 +148,6 @@ class CallRepository
     :retry
   end
 
-  # Todo atributo vai por placeholder (#a0, #a1...): status, caller etc. são palavras reservadas no DynamoDB.
   def name_ref(names, attribute)
     names.key(attribute) || "#a#{names.size}".tap { |placeholder| names[placeholder] = attribute }
   end

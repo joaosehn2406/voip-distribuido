@@ -1,11 +1,6 @@
 using System.Runtime.InteropServices;
 using AudioRelay;
 
-// Nó de mídia (media-1, media-2...): relay RTP/RTCP persistente, com uma faixa de portas UDP própria.
-// A Central escolhe o nó pelo heartbeat na tabela media-nodes (o que tiver mais portas livres) e pede uma
-// sessão por chamada (PUT /sessions/{callId}); no fim da chamada, DELETE. Sessão abandonada (Central caiu,
-// DELETE perdido) é liberada sozinha depois de IDLE_TIMEOUT_SECONDS sem pacotes.
-
 NodeOptions o;
 try { o = NodeOptions.FromEnvironment(); }
 catch (Exception ex) when (ex is ArgumentException or FormatException)

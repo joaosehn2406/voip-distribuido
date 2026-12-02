@@ -1,9 +1,4 @@
-# Botões dos cenários de falha da apresentação (F1-F8). Os scripts em ../demo/ aplicam, por exemplo:
-#   terraform apply -var 'demo={ramal_failure_rate=1}'      (F1)
-# O padrão (demo = {}) é o sistema normal: nada aqui muda os serviços.
-
 locals {
-  # Variáveis extras de cada serviço quando um botão está ligado
   demo_env = {
     ramal = merge(
       var.demo.ramal_failure_rate > 0 ? { CHAOS_FAILURE_RATE = tostring(var.demo.ramal_failure_rate) } : {},

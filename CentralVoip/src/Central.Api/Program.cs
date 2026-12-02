@@ -19,19 +19,17 @@ builder.Services.AddSingleton(options);
 builder.Services.AddSingleton(NpgsqlDataSource.Create(options.ConnectionString));
 builder.Services.AddSingleton<IAmazonSQS>(_ =>
 {
-    // Falha rápido com o broker fora (R6/F6): a outbox guarda o evento e o OutboxPublisher tenta de novo com backoff
     var cfg = new AmazonSQSConfig { Timeout = TimeSpan.FromSeconds(10), MaxErrorRetry = 1 };
     if (options.AwsEndpointUrl is { } url)
     {
-        cfg.ServiceURL = url;                    // MiniStack: http://ministack:4566
+        cfg.ServiceURL = url;
         cfg.AuthenticationRegion = options.AwsRegion;
     }
     else cfg.RegionEndpoint = Amazon.RegionEndpoint.GetBySystemName(options.AwsRegion);
-    return new AmazonSQSClient(cfg);             // credenciais via AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY
+    return new AmazonSQSClient(cfg);
 });
 builder.Services.AddSingleton<IAmazonSimpleNotificationService>(_ =>
 {
-    // Fanout do call.completed (SNS_TOPIC_ARN): mesmos prazos curtos da fila; a outbox segura o evento se cair
     var cfg = new AmazonSimpleNotificationServiceConfig { Timeout = TimeSpan.FromSeconds(10), MaxErrorRetry = 1 };
     if (options.AwsEndpointUrl is { } url)
     {
@@ -43,7 +41,6 @@ builder.Services.AddSingleton<IAmazonSimpleNotificationService>(_ =>
 });
 if (options.RamalServiceUrl is { } ramalUrl)
 {
-    // Serviço de Ramal (Java): autoriza/reserva a chamada e é compensado se ela falhar
     builder.Services.AddHttpClient(RamalHttpClient.HttpClientName, c =>
     {
         c.BaseAddress = new Uri(ramalUrl.TrimEnd('/') + "/");
@@ -54,17 +51,16 @@ if (options.RamalServiceUrl is { } ramalUrl)
 else builder.Services.AddSingleton<IMediaClient, SimulatedMediaClient>();
 if (options.AudioRelayEnabled)
 {
-    // Nós de mídia (media-1, media-2): Scan na tabela media-nodes + sessão por chamada no nó escolhido
     builder.Services.AddSingleton<IAmazonDynamoDB>(_ =>
     {
         var cfg = new AmazonDynamoDBConfig { Timeout = TimeSpan.FromSeconds(5), MaxErrorRetry = 1 };
         if (options.AwsEndpointUrl is { } url)
         {
-            cfg.ServiceURL = url;                // MiniStack
+            cfg.ServiceURL = url;
             cfg.AuthenticationRegion = options.AwsRegion;
         }
         else cfg.RegionEndpoint = Amazon.RegionEndpoint.GetBySystemName(options.AwsRegion);
-        return new AmazonDynamoDBClient(cfg);    // AWS real: credenciais da task role
+        return new AmazonDynamoDBClient(cfg);
     });
     builder.Services.AddHttpClient(MediaNodeAudioRelay.HttpClientName, c => c.Timeout = TimeSpan.FromSeconds(5));
     builder.Services.AddSingleton<IMediaNodeDirectory, DynamoMediaNodeDirectory>();
@@ -79,7 +75,6 @@ if (options.SipEnabled)
 }
 builder.Services.AddSingleton<IAmazonECS>(_ =>
 {
-    // Escala do Ramal pela demanda (RAMAL_SCALER_ENABLED): DescribeServices/UpdateService no serviço do Ramal
     var cfg = new AmazonECSConfig { Timeout = TimeSpan.FromSeconds(10), MaxErrorRetry = 1 };
     if (options.AwsEndpointUrl is { } url)
     {
@@ -95,7 +90,6 @@ builder.Services.AddHostedService<RamalScaler>();
 
 var app = builder.Build();
 
-// Postgres pode demorar a ficar pronto no compose: tenta por até ~60s.
 var ds = app.Services.GetRequiredService<NpgsqlDataSource>();
 for (var attempt = 1; ; attempt++)
 {
@@ -118,7 +112,6 @@ app.MapGet("/health", async (NpgsqlDataSource db) =>
     catch { return Results.Json(new { status = "unhealthy" }, statusCode: 503); }
 });
 
-// "REGISTER": cadastra/registra um ramal
 app.MapPost("/extensions", async (RegisterRequest req, CallService svc, CancellationToken ct) =>
 {
     if (string.IsNullOrWhiteSpace(req.Number)) return Results.BadRequest(new { error = "number é obrigatório" });
@@ -126,7 +119,6 @@ app.MapPost("/extensions", async (RegisterRequest req, CallService svc, Cancella
     return Results.Ok(new { number = req.Number.Trim(), registered = true });
 });
 
-// "INVITE": entrada assíncrona (R3) — responde 202 com o id; o cliente consulta o status depois
 app.MapPost("/calls", async (CreateCallRequest req, CallService svc, CancellationToken ct) =>
 {
     if (string.IsNullOrWhiteSpace(req.Caller) || string.IsNullOrWhiteSpace(req.Callee))
@@ -134,7 +126,6 @@ app.MapPost("/calls", async (CreateCallRequest req, CallService svc, Cancellatio
     if (req.Caller.Trim() == req.Callee.Trim())
         return Results.BadRequest(new { error = "caller e callee devem ser diferentes" });
 
-    // "audio": true aloca áudio num nó de mídia também para chamadas pela API (padrão false: carga sem softphones)
     var id = await svc.RequestCallAsync(req.Caller.Trim(), req.Callee.Trim(), req.Audio ?? false, ct);
     return Results.Accepted($"/calls/{id}", new { callId = id, status = CallStatus.Requested });
 });
@@ -145,7 +136,6 @@ app.MapGet("/calls/{callId}", async (string callId, CallService svc, Cancellatio
     return c is null ? Results.NotFound() : Results.Ok(CallView.From(c));
 });
 
-// Respostas do destino (200 OK / 486 Busy-Reject / BYE)
 app.MapPost("/calls/{callId}/answer", async (string callId, CallService svc, CancellationToken ct) =>
     ToResult(await svc.AnswerAsync(callId, ct)));
 app.MapPost("/calls/{callId}/reject", async (string callId, CallService svc, CancellationToken ct) =>
@@ -173,5 +163,4 @@ public sealed record CallView(string CallId, string Caller, string Callee, strin
             c.Audio ? new AudioView(c.AudioNode, c.AudioHost, c.AudioPortA, c.AudioPortB) : null);
 }
 
-/// <summary>Sessão de áudio da chamada no nó de mídia: o chamador manda para host:portA, o destino para host:portB.</summary>
 public sealed record AudioView(string? Node, string? Host, int? PortA, int? PortB);

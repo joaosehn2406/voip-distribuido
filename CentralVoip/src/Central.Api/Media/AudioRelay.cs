@@ -4,35 +4,19 @@ using Central.Api.Config;
 
 namespace Central.Api.Media;
 
-/// <summary>Para onde os ramais mandam o áudio de uma chamada: o nó de mídia escolhido e as duas pernas da sessão.</summary>
-/// <param name="Node">Nó de mídia (media-1, media-2...).</param>
-/// <param name="ControlUrl">API de controle do nó (para liberar a sessão de qualquer réplica).</param>
-/// <param name="PortA">Porta UDP (RTP; RTCP na seguinte) para onde o CHAMADOR envia.</param>
-/// <param name="PortB">Porta UDP (RTP; RTCP na seguinte) para onde o DESTINO envia.</param>
 public sealed record AudioEndpoint(string Node, string ControlUrl, string Host, int PortA, int PortB);
 
 public sealed class AudioUnavailableException(string message) : Exception(message);
 
-/// <summary>
-/// Áudio pelos nós de mídia (media-1, media-2): relays RTP persistentes, cada um com a sua faixa de portas UDP.
-/// Mais um passo da saga do CallWorker, com compensação (liberar a sessão no nó) se a chamada falhar ou terminar.
-/// </summary>
 public interface IAudioRelay
 {
     bool Enabled { get; }
 
-    /// <summary>
-    /// Escolhe o nó com mais portas livres (Scan na tabela media-nodes) e abre a sessão da chamada nele.
-    /// <paramref name="onAllocated"/> grava a sessão no banco: daí em diante qualquer réplica consegue liberá-la.
-    /// Se devolver false, a chamada já acabou e a sessão é liberada na hora.
-    /// </summary>
     Task<AudioEndpoint> AllocateAsync(string callId, Func<AudioEndpoint, Task<bool>> onAllocated, CancellationToken ct);
 
-    /// <summary>Idempotente: liberar uma sessão que não existe mais não é erro.</summary>
     Task ReleaseAsync(string controlUrl, string callId, string reason, CancellationToken ct);
 }
 
-/// <summary>AUDIO_RELAY_ENABLED desligado: o áudio vai direto entre os ramais.</summary>
 public sealed class DisabledAudioRelay : IAudioRelay
 {
     public bool Enabled => false;
@@ -49,7 +33,6 @@ public sealed class MediaNodeAudioRelay(
 {
     public const string HttpClientName = "media-nodes";
 
-    /// <summary>Prazo de cada PUT num nó. O nó recusa (410) o pedido que chegar depois disso: sem sessão órfã.</summary>
     public static readonly TimeSpan NodeTimeout = TimeSpan.FromSeconds(2);
 
     public bool Enabled => true;
@@ -84,7 +67,6 @@ public sealed class MediaNodeAudioRelay(
         throw new AudioUnavailableException($"Nenhum nó de mídia aceitou a chamada {callId}: {string.Join("; ", refused)}");
     }
 
-    /// <summary>PUT /sessions/{callId} no nó. null = nó cheio ou fora do ar (a Central tenta o próximo).</summary>
     private async Task<AudioEndpoint?> TryAllocateAsync(HttpClient http, MediaNode node, string callId, List<string> refused, CancellationToken ct)
     {
         try
@@ -97,7 +79,6 @@ public sealed class MediaNodeAudioRelay(
             using var response = await http.SendAsync(put, timeout.Token);
             if (!response.IsSuccessStatusCode)
             {
-                // Recusa explícita (503 sem portas, 410 prazo/compensada): o nó não alocou nada
                 refused.Add($"{node.NodeId}: HTTP {(int)response.StatusCode}");
                 log.LogWarning("Nó {Node} recusou a chamada {CallId} ({Status}); tentando o próximo",
                     node.NodeId, callId, (int)response.StatusCode);
@@ -110,9 +91,6 @@ public sealed class MediaNodeAudioRelay(
         catch (Exception ex) when (ex is HttpRequestException or AudioUnavailableException or System.Text.Json.JsonException
                                        or OperationCanceledException)
         {
-            // Sem resposta válida NÃO quer dizer que o nó não alocou (a resposta pode ter se perdido no caminho).
-            // Cancela essa tentativa no nó: o DELETE deixa uma marca lá, então nem um PUT atrasado reabre a sessão.
-            // Só conexão recusada/sem rota garante que o pedido nem saiu.
             if (ex is not HttpRequestException { HttpRequestError: HttpRequestError.ConnectionError }) CancelAmbiguous(node, callId);
             if (ex is OperationCanceledException && ct.IsCancellationRequested) throw;
             refused.Add($"{node.NodeId}: {ex.Message}");
@@ -122,11 +100,6 @@ public sealed class MediaNodeAudioRelay(
         }
     }
 
-    /// <summary>
-    /// Alocação ambígua (prazo estourou, conexão caiu, resposta ilegível): DELETE em segundo plano, com algumas
-    /// tentativas (o nó pode estar congelado). Se nada disso chegar, o nó ainda recusa o PUT vencido (410) e
-    /// libera sozinho a sessão sem áudio (IDLE_TIMEOUT_SECONDS).
-    /// </summary>
     private void CancelAmbiguous(MediaNode node, string callId) => _ = Task.Run(async () =>
     {
         for (var attempt = 1; ; attempt++)

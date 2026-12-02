@@ -47,8 +47,6 @@ public class ExtensionController {
             throw new ApiException(HttpStatus.BAD_REQUEST, "invalid_request",
                     "Número de ramal inválido: use até 20 letras, dígitos, '-' ou '_'.");
         }
-        // Campo omitido (null) = mantém o valor atual; num ramal novo, vale o padrão (ver repositório).
-        // Assim {"status":"blocked"} só bloqueia, sem apagar departamento nem limite.
         String status = req.status();
         if (status != null && !STATUSES.contains(status)) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "invalid_request", "status deve ser active ou blocked.");
@@ -58,7 +56,6 @@ public class ExtensionController {
             throw new ApiException(HttpStatus.BAD_REQUEST, "invalid_request", "maxConcurrentCalls deve ser >= 1.");
         }
         String owner = req.owner() == null || req.owner().isBlank() ? null : req.owner();
-        // Mesmos limites das colunas (V1__schema.sql): entrada longa é erro do cliente (400), não 500 do banco
         if (owner != null && owner.length() > 120) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "invalid_request", "owner aceita até 120 caracteres.");
         }

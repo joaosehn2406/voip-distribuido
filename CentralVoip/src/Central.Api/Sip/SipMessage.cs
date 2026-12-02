@@ -4,7 +4,6 @@ using System.Text.RegularExpressions;
 
 namespace Central.Api.Sip;
 
-/// <summary>Mensagem SIP (RFC 3261) mínima: request ou response, cabeçalhos em ordem e corpo (SDP) opaco.</summary>
 public sealed class SipMessage
 {
     public bool IsRequest { get; set; }
@@ -21,11 +20,9 @@ public sealed class SipMessage
         ["l"] = "Content-Length", ["c"] = "Content-Type", ["k"] = "Supported",
     };
 
-    // ---------- parse / serialize ----------
-
     public static SipMessage? TryParse(byte[] data)
     {
-        if (data.Length < 12) return null; // keep-alives (CRLF) e lixo
+        if (data.Length < 12) return null;
         var raw = Encoding.UTF8.GetString(data);
         var split = raw.IndexOf("\r\n\r\n", StringComparison.Ordinal);
         var head = split < 0 ? raw : raw[..split];
@@ -51,7 +48,7 @@ public sealed class SipMessage
         {
             var line = lines[i];
             if (line.Length == 0) continue;
-            if ((line[0] == ' ' || line[0] == '\t') && msg.Headers.Count > 0) // continuação de linha
+            if ((line[0] == ' ' || line[0] == '\t') && msg.Headers.Count > 0)
             {
                 var last = msg.Headers[^1];
                 msg.Headers[^1] = new(last.Key, last.Value + " " + line.Trim());
@@ -88,8 +85,6 @@ public sealed class SipMessage
         return c;
     }
 
-    // ---------- cabeçalhos ----------
-
     private static bool Is(KeyValuePair<string, string> h, string name) =>
         h.Key.Equals(name, StringComparison.OrdinalIgnoreCase);
 
@@ -125,15 +120,12 @@ public sealed class SipMessage
         return m.Success ? m.Groups[1].Value : null;
     }
 
-    /// <summary>Usuário (ramal) de um URI SIP ou de um cabeçalho From/To/Contact.</summary>
     public static string? UserOf(string? uriOrHeader)
     {
         if (uriOrHeader is null) return null;
         var m = Regex.Match(uriOrHeader, @"sips?:([^@;>\s:]+)@", RegexOptions.IgnoreCase);
         return m.Success ? m.Groups[1].Value : null;
     }
-
-    // ---------- Via ----------
 
     public string? TopVia => Get("Via")?.Split(',')[0].Trim();
 
@@ -153,7 +145,6 @@ public sealed class SipMessage
         return m.Success ? m.Groups[1].Value : null;
     }
 
-    /// <summary>Preenche rport/received no Via de topo, para respostas chegarem ao endereço de origem real (NAT/Docker).</summary>
     public static string WithReceived(string via, IPEndPoint from)
     {
         via = Regex.Replace(via, @";\s*received=[^;,\s]+", "", RegexOptions.IgnoreCase);
@@ -162,8 +153,6 @@ public sealed class SipMessage
             : via;
         return $"{via};received={from.Address}";
     }
-
-    // ---------- fábrica de respostas ----------
 
     public static SipMessage CreateResponse(SipMessage req, int code, string reason, string? toTag = null, IPEndPoint? receivedFrom = null)
     {

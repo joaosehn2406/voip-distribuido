@@ -42,8 +42,6 @@ def out(obj):
     print(json.dumps(obj, ensure_ascii=False))
 
 
-# ---------- Central ----------
-
 def register(*numbers):
     for n in numbers:
         http("POST", f"{CENTRAL}/extensions", {"number": str(n)})
@@ -200,8 +198,6 @@ def cmd_load(a):
     out({"resultado": groups, "callIds": [c["callId"] for c in res]})
 
 
-# ---------- ramal ----------
-
 def cmd_ramal_sessions(a):
     code, r = http("GET", f"{RAMAL}/sessions?status={a.status}")
     out(r if code == 200 else {"http": code, "erro": r})
@@ -233,8 +229,6 @@ def cmd_health(a):
     code, _ = http("GET", a.url, timeout=3)
     sys.exit(0 if code == 200 else 1)
 
-
-# ---------- nós de mídia ----------
 
 def scan(table):
     req = urllib.request.Request(
@@ -290,8 +284,6 @@ def cmd_node_release(a):
     for cid in a.ids:
         http("DELETE", f"{url}/sessions/{cid}")
 
-
-# ---------- eventos ----------
 
 def ts(t):
     return t.strftime("%Y-%m-%dT%H:%M:%S.%fZ")

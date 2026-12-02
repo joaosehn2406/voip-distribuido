@@ -1,5 +1,3 @@
-# use_ministack = true  -> todas as chamadas vão para o MiniStack (http://localhost:4566)
-# use_ministack = false -> o mesmo código sobe na AWS de verdade, com as suas credenciais
 provider "aws" {
   region = var.aws_region
 

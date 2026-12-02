@@ -22,7 +22,6 @@ module Api
         from = timestamp("started_at_from")
         to = timestamp("started_at_to")
         raise ArgumentError if from && to && from > to
-        # Scan filtrado no DynamoDB; ordenação e paginação aqui (volume de uma central de ramais)
         calls = CallRepository.new.list(**filters, started_from: from, started_to: to)
           .sort { |a, b| [b.started_at, b.call_id] <=> [a.started_at, a.call_id] }
         total = calls.size

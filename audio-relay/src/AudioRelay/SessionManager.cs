@@ -2,17 +2,8 @@ using System.Net.Sockets;
 
 namespace AudioRelay;
 
-/// <summary>Resultado de uma alocação: para onde o chamador (A) e o destino (B) mandam o áudio.</summary>
-/// <param name="Created">false = a sessão já existia (PUT repetido pela Central é idempotente).</param>
-/// <param name="Released">true = esta chamada já foi liberada/cancelada aqui: o PUT é recusado (não reabre).</param>
 public sealed record Allocation(string CallId, int PortA, int PortB, bool Created, bool Released = false);
 
-/// <summary>
-/// Sessões de áudio do nó. A faixa [PortMin, PortMax] é dividida em slots de 4 portas; cada chamada ocupa um
-/// slot (perna A = base, base+1; perna B = base+2, base+3). O nó é a fonte da verdade das portas: a Central
-/// só escolhe o nó (pelo heartbeat no DynamoDB) e pede a sessão aqui, então duas réplicas da Central nunca
-/// recebem o mesmo slot.
-/// </summary>
 public sealed class SessionManager : IDisposable
 {
     private sealed class Session
@@ -30,8 +21,6 @@ public sealed class SessionManager : IDisposable
     private readonly Dictionary<string, Session> _byCall = new(StringComparer.Ordinal);
     private readonly Session?[] _slots;
 
-    // Marcas de chamadas já liberadas (inclusive DELETE que chegou ANTES do PUT): um PUT atrasado ou repetido
-    // da mesma chamada não reabre a sessão. Mesma ideia do 'released' sem participantes no serviço de Ramal.
     private readonly Dictionary<string, DateTime> _released = new(StringComparer.Ordinal);
     public static readonly TimeSpan TombstoneTtl = TimeSpan.FromMinutes(10);
 
@@ -42,14 +31,12 @@ public sealed class SessionManager : IDisposable
         _slots = new Session?[o.Slots];
     }
 
-    /// <summary>Disparado depois de cada alocação ou liberação (o heartbeat publica na hora).</summary>
     public event Action? Changed;
 
     public int ActiveSessions { get { lock (_gate) return _byCall.Count; } }
 
     public int FreePorts => (_o.Slots - ActiveSessions) * NodeOptions.PortsPerSession;
 
-    /// <summary>Abre (ou devolve) a sessão da chamada. null = sem slot livre.</summary>
     public Allocation? Allocate(string callId)
     {
         Session? created = null;
@@ -68,7 +55,6 @@ public sealed class SessionManager : IDisposable
                 try { relay = new Relay(callId, _o.Bind, portA, portA + 2, _o.Relatch, _log); }
                 catch (SocketException ex)
                 {
-                    // Porta ocupada por outro processo no host: pula o slot
                     _log($"slot {slot} (UDP {portA}-{portA + 3}) indisponível: {ex.Message}");
                     continue;
                 }
@@ -86,10 +72,6 @@ public sealed class SessionManager : IDisposable
         return new Allocation(callId, created.Relay.PortA, created.Relay.PortB, Created: true);
     }
 
-    /// <summary>
-    /// Idempotente: liberar uma sessão que não existe devolve false e não é erro. Em qualquer caso a chamada fica
-    /// marcada como liberada: um PUT dela que chegue depois (atrasado na rede) é recusado.
-    /// </summary>
     public bool Release(string callId, string reason)
     {
         Session? session;
@@ -108,7 +90,6 @@ public sealed class SessionManager : IDisposable
         return true;
     }
 
-    /// <summary>Libera as sessões sem pacote há mais de IdleTimeout. Devolve os callIds liberados.</summary>
     public IReadOnlyList<string> ReapIdle()
     {
         List<string> idle;

@@ -4,7 +4,6 @@ require "json"
 require "uri"
 
 module LocalAws
-  # Os scripts locais só falam com um MiniStack explícito, nunca com a AWS real.
   def self.endpoint!(variable)
     endpoint = URI.parse(ENV.fetch(variable))
     unless endpoint.scheme == "http" && %w[localhost 127.0.0.1 ::1 ministack].include?(endpoint.host) &&

@@ -1,7 +1,4 @@
 #!/usr/bin/env bash
-# F1 — Compensação. A dependência falha 100% das vezes e a Central desfaz os passos anteriores.
-#   ./demo/f1.sh          serviço de ramal com 100% de falha (CHAOS_FAILURE_RATE=1)
-#   ./demo/f1.sh midia    os dois nós de mídia fora: a sessão que o ramal já tinha aberto é desfeita
 source "$(dirname "$0")/lib.sh"
 preparar
 MODO=${1:-ramal}

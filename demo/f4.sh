@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# F4 — Mensagem venenosa: payload inválido vai para a DLQ depois de N tentativas; as outras seguem.
 source "$(dirname "$0")/lib.sh"
 preparar
 

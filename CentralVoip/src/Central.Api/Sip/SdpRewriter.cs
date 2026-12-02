@@ -1,10 +1,5 @@
 namespace Central.Api.Sip;
 
-/// <summary>
-/// Faz o áudio passar pelo nó de mídia: troca o endereço (c=) e a porta do m=audio pelos do relay.
-/// Outras mídias (vídeo, segundo áudio) são desligadas (porta 0), e candidatos ICE e a=rtcp são removidos
-/// para os softphones não tentarem um caminho direto. O RTCP vai na porta seguinte à do RTP (padrão).
-/// </summary>
 public static class SdpRewriter
 {
     private static readonly string[] DroppedAttributes =
@@ -22,7 +17,6 @@ public static class SdpRewriter
         {
             if (line.StartsWith("c=IN IP4 ", StringComparison.Ordinal) || line.StartsWith("c=IN IP6 ", StringComparison.Ordinal))
             {
-                // c=0.0.0.0 é "em espera" no estilo antigo (RFC 2543): mantém
                 var address = line[9..].Split('/')[0].Trim();
                 output.Add(address == "0.0.0.0" ? line : $"c=IN IP4 {host}");
                 continue;
@@ -38,7 +32,7 @@ public static class SdpRewriter
                         parts[1] = port.ToString(System.Globalization.CultureInfo.InvariantCulture);
                         audioDone = true;
                     }
-                    else parts[1] = "0"; // o relay só leva um fluxo de áudio
+                    else parts[1] = "0";
                 }
                 output.Add(string.Join(' ', parts));
                 continue;

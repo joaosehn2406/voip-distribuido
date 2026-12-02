@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Mostra o estado do sistema: serviços, bancos da Central, ramal, nós de mídia, filas e Auditoria.
 source "$(dirname "$0")/lib.sh"
 preparar
 titulo "Serviços ECS (containers)"

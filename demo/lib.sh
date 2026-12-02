@@ -1,11 +1,4 @@
 #!/usr/bin/env bash
-# Funções comuns dos cenários de falha (F1-F8). Não rode direto: os scripts demo/f*.sh carregam este arquivo.
-#
-# Precisa de: docker, aws (CLI v2) e o ambiente no ar (docker compose up -d na pasta voip-distribuido/).
-# terraform na máquina é opcional: sem ele, os botões de falha rodam pelo serviço "terraform" do compose.
-# Linux e WSL: funciona direto. Windows sem WSL: Git Bash (o MSYS_NO_PATHCONV abaixo evita a conversão de caminhos).
-#
-# DEMO_PAUSA=1  -> para em cada passo e espera Enter (bom para apresentar ao vivo)
 
 set -uo pipefail
 export MSYS_NO_PATHCONV=1
@@ -15,18 +8,14 @@ ROOT=$(dirname "$DEMO_DIR")
 TF_DIR="$ROOT/infra-terraform"
 MINISTACK_URL=${MINISTACK_URL:-http://localhost:4566}
 export AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test AWS_DEFAULT_REGION=us-east-1 AWS_PAGER=""
-PREFIX=voip-local                 # projeto-ambiente do tfvars
-QUEUE=chamadas-encerradas         # fila da Auditoria (assinante do tópico)
-QUEUE_RAMAL=ramal-chamadas-encerradas   # fila do Ramal (assinante do tópico)
+PREFIX=voip-local
+QUEUE=chamadas-encerradas
+QUEUE_RAMAL=ramal-chamadas-encerradas
 TOPIC_ARN=arn:aws:sns:us-east-1:000000000000:chamadas-encerradas
 TOOLS=voip-demo-tools
 FALHAS=0
 
-# grep que lê a entrada inteira: "grep -q" sai no primeiro acerto, quem escreve no pipe leva SIGPIPE e,
-# com pipefail, o pipeline inteiro conta como falha mesmo tendo achado.
 tem() { grep "$@" >/dev/null; }
-
-# ---------- saída ----------
 
 titulo()   { printf '\n\033[1;36m══ %s ══\033[0m\n' "$*"; }
 esperado() { printf '\033[1mEsperado:\033[0m %s\n' "$*"; }
@@ -43,10 +32,6 @@ fim() {
   printf '\n\033[1;31mRESULTADO: %s verificação(ões) falharam\033[0m\n' "$FALHAS"; exit 1
 }
 
-# ---------- containers ----------
-
-# A AWS CLI para Windows escreve CRLF; Bash preserva o CR em $(...) e em read.
-# Normalize a saida para comparacoes de revisao, contagens e IDs nos roteiros.
 awsl()        { aws --endpoint-url "$MINISTACK_URL" "$@" | tr -d '\r'; }
 containers()  { docker ps --format '{{.Names}}' | grep -E "^ministack-ecs-[0-9a-f]+-$1\$" || true; }
 container()   { containers "$1" | head -1; }
@@ -55,8 +40,6 @@ rds()         { docker ps --format '{{.Names}}' | grep -E '^ministack-rds-.*post
 sql_central() { docker exec "$(rds)" psql -U voip_admin -d central -P pager=off -c "$1"; }
 sql_value()   { docker exec "$(rds)" psql -U voip_admin -d central -Atc "$1"; }
 
-# O Docker pode entregar o IP do MiniStack a outra task enquanto o F6 o deixa fora da rede.
-# No Docker Desktop, a porta publicada no Windows tambem depende do IP original.
 ministack_ip() { docker inspect -f '{{(index .NetworkSettings.Networks "sip-local").IPAddress}}' ministack 2>/dev/null; }
 reconectar_ministack() {
   local ip=${1:-} ocupante
@@ -81,18 +64,16 @@ reconectar_ministack() {
   return 1
 }
 
-# Logs de todas as réplicas de um serviço desde um instante (RFC 3339), com o nome curto do container
 logs_since() {
   local svc=$1 since=$2 c
   for c in $(containers "$svc"); do
     docker logs --since "$since" "$c" 2>&1 \
       | grep -vE 'Start processing HTTP|Sending HTTP request|Received HTTP response|End processing HTTP' \
-      | sed "s/^/[${c#ministack-ecs-}] /" || true   # réplica sem linhas novas não é erro (pipefail)
+      | sed "s/^/[${c#ministack-ecs-}] /" || true
   done
 }
 agora() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 
-# Espera uma condição (comando) com prazo: espera "descrição" segundos comando...
 espera() {
   local desc=$1 prazo=$2; shift 2
   local t0=$SECONDS
@@ -102,8 +83,6 @@ espera() {
   done
   info "$desc ($((SECONDS - t0))s)"
 }
-
-# ---------- ferramentas dentro da rede sip-local ----------
 
 tools_up() {
   if ! docker ps --format '{{.Names}}' | tem -x "$TOOLS"; then
@@ -118,10 +97,8 @@ tool() {
 }
 json() { docker exec -i "$TOOLS" python -c "import json,sys; d=json.load(sys.stdin); print($1)"; }
 
-# ---------- filas e tabelas ----------
-
 queue_url()   { echo "$MINISTACK_URL/000000000000/$1"; }
-queue_count() {  # visíveis + em processamento
+queue_count() {
   awsl sqs get-queue-attributes --queue-url "$(queue_url "$1")" \
     --attribute-names ApproximateNumberOfMessages ApproximateNumberOfMessagesNotVisible \
     --query 'sum([to_number(Attributes.ApproximateNumberOfMessages), to_number(Attributes.ApproximateNumberOfMessagesNotVisible)])' \
@@ -136,9 +113,8 @@ mostra_filas() {
   done
 }
 publica() { awsl sqs send-message --queue-url "$(queue_url "$QUEUE")" --message-body "$1" --query MessageId --output text; }
-# Publica no tópico: o SNS entrega uma cópia na fila da Auditoria e outra na do Ramal
 publica_topico() { awsl sns publish --topic-arn "$TOPIC_ARN" --message "$1" --query MessageId --output text; }
-chamada_auditoria() {  # item da tabela chamadas (call_id, status, nº de messageIds)
+chamada_auditoria() {
   awsl dynamodb get-item --table-name chamadas --consistent-read --key "{\"call_id\":{\"S\":\"$1\"}}" \
     --query 'Item.[call_id.S, caller.S, callee.S, status.S, duration_seconds.N, length(message_ids.SS)]' --output text
 }
@@ -146,23 +122,18 @@ mensagens_da_chamada() {
   awsl dynamodb get-item --table-name chamadas --consistent-read --key "{\"call_id\":{\"S\":\"$1\"}}" \
     --query 'length(Item.message_ids.SS)' --output text 2>/dev/null
 }
-na_inbox() {  # o messageId está no inbox da Auditoria (gravado na mesma transação do item)?
+na_inbox() {
   [ "$(awsl dynamodb get-item --table-name auditoria-mensagens --consistent-read \
         --key "{\"message_id\":{\"S\":\"$1\"}}" --query 'Item.call_id.S' --output text 2>/dev/null)" = "$2" ]
 }
-no_ramal() {  # o Ramal processou o evento desta chamada? (inbox do Ramal; padrão: 1 vez)
+no_ramal() {
   [ "$(tool ramal-events | json 'sum(1 for e in d if e["callId"] == "'"$1"'")')" = "${2:-1}" ]
 }
 na_auditoria() { [ "$(mensagens_da_chamada "$1")" = "${2:-1}" ]; }
 
-# ---------- Terraform: liga/desliga os botões de falha (variável demo) ----------
-
-# terraform da máquina, se houver; senão o serviço "terraform" do docker compose (mesmo estado, mesmo MiniStack)
 tf() {
   if command -v terraform >/dev/null; then (cd "$TF_DIR" && terraform "$@")
   else
-    # Git Bash desativa a conversao automatica de caminhos para preservar caminhos
-    # internos dos containers (/tools.py, /infra, etc.). O -f e um caminho do host.
     local compose_file="$ROOT/docker-compose.yml"
     if [ -n "${MSYSTEM:-}" ] && command -v cygpath >/dev/null; then
       compose_file=$(cygpath -w "$compose_file")
@@ -171,8 +142,6 @@ tf() {
   fi
 }
 
-# tf_demo '{ramal_failure_rate=1}' [serviço que precisa terminar de trocar] ...
-# Mantém o lan_ip atual (modo softphone), se houver.
 tf_demo() {
   local demo=$1; shift
   local lan extra=()
@@ -186,14 +155,10 @@ tf_demo() {
   for svc in "$@"; do espera_troca "$svc"; done
   case " $* " in
     *" auditoria-consumer "*)
-      # O long polling (20 s) que a réplica antiga deixou aberto no SQS ainda pode "pegar" uma mensagem e prendê-la
-      # pela visibilidade antiga (120 s). Nada se perde, mas atrasa: espera essas conexões expirarem.
       info "esperando 21 s o long polling das réplicas antigas expirar"; sleep 21 ;;
   esac
 }
 
-# Espera o serviço ficar com a quantidade desejada de réplicas, todas na revisão atual da task definition
-# (vale para troca de configuração, que cria revisão nova, e para mudança só de réplicas)
 espera_troca() {
   local svc=$1 desired rev
   read -r desired rev < <(awsl ecs describe-services --cluster "$PREFIX-cluster" --services "$svc" \
@@ -212,8 +177,6 @@ _no_ar() {
 
 espera_ramal() { espera "ramal respondendo no ALB" 120 tool health "http://ministack:4566/_alb/$PREFIX-ramal/health"; }
 
-# ---------- estado ----------
-
 estado_central() {
   sql_central "SELECT status, coalesce(outcome,'-') AS resultado, coalesce(failure_reason,'-') AS motivo, count(*) FROM calls GROUP BY 1,2,3 ORDER BY 1,2,3;"
   sql_central "SELECT status AS ramais_na_central, count(*) FROM extensions GROUP BY 1;"
@@ -230,7 +193,6 @@ preparar() {
   tools_up
 }
 
-# Quantos nós de mídia têm heartbeat nos últimos 6 s (sucesso se >= $1, padrão 2)
 nos_vivos() {
   local n
   n=$(awsl dynamodb scan --table-name media-nodes \

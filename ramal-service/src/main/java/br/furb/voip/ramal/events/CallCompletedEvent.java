@@ -82,7 +82,6 @@ public record CallCompletedEvent(
                 return node.get("Message").asText();
             }
         } catch (JsonProcessingException e) {
-            // não é JSON: o parse principal recusa
         }
         return body;
     }

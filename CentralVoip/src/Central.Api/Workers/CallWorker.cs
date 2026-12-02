@@ -4,11 +4,6 @@ using Central.Api.Media;
 
 namespace Central.Api.Workers;
 
-/// <summary>
-/// Processa chamadas aceitas pela API: reserva ramais → abre mídia (dependência instável) → aloca o áudio num nó
-/// de mídia (se a chamada quer áudio) → toca. Se um passo falha ou demora, compensa os anteriores (libera ramais,
-/// sessão no ramal e sessão no nó de mídia). Pode rodar em N réplicas (R4).
-/// </summary>
 public sealed class CallWorker(
     CallService calls, IMediaClient media, IAudioRelay audio, CentralOptions options, ILogger<CallWorker> log)
     : BackgroundService
@@ -42,11 +37,10 @@ public sealed class CallWorker(
 
     private async Task ConnectAsync(CallRow call, CancellationToken ct)
     {
-        // A chamada à mídia não é cancelada no timeout: se ela responder tarde, tratamos o resultado atrasado (F7).
         var mediaTask = media.OpenSessionAsync(call.CallId, call.Caller, call.Callee, CancellationToken.None);
         var finished = await Task.WhenAny(mediaTask, Task.Delay(options.MediaTimeoutMs, ct));
 
-        if (ct.IsCancellationRequested) return; // desligando: o sweep recupera a chamada 'connecting'
+        if (ct.IsCancellationRequested) return;
 
         if (finished != mediaTask)
         {
@@ -67,17 +61,15 @@ public sealed class CallWorker(
         {
             var session = await mediaTask;
 
-            // Áudio: sessão no nó de mídia com mais portas livres (só para chamadas com áudio).
             AudioEndpoint? audioEndpoint = null;
             if (call.Audio && audio.Enabled)
             {
                 audioEndpoint = await AllocateAudioAsync(call, ct);
-                if (audioEndpoint is null) return; // falhou e já foi compensada (ou a réplica está desligando)
+                if (audioEndpoint is null) return;
             }
 
             if (!await calls.MarkRingingAsync(call.CallId, session, CancellationToken.None))
             {
-                // Outro caminho (ex.: sweep) já encerrou a chamada: a sessão recém-criada precisa ser desfeita.
                 await media.ReleaseSessionAsync(call.CallId, CancellationToken.None);
                 if (audioEndpoint is not null)
                     await audio.ReleaseAsync(audioEndpoint.ControlUrl, call.CallId, "chamada já encerrada", CancellationToken.None);
@@ -91,12 +83,6 @@ public sealed class CallWorker(
         }
     }
 
-    /// <summary>
-    /// Passo da saga: Scan na tabela media-nodes, escolhe o nó com mais portas livres e abre a sessão nele
-    /// (AUDIO_START_TIMEOUT_MS). Falha ou demora → FailAsync, que libera os ramais, a sessão no ramal e a sessão
-    /// no nó (se já foi gravada). Se o PUT for cortado no meio e a sessão abrir mesmo assim, o nó a libera
-    /// sozinho por inatividade.
-    /// </summary>
     private async Task<AudioEndpoint?> AllocateAudioAsync(CallRow call, CancellationToken ct)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -108,7 +94,7 @@ public sealed class CallWorker(
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
-            return null; // desligando: o sweep compensa a chamada presa em 'connecting' (F2)
+            return null;
         }
         catch (OperationCanceledException)
         {

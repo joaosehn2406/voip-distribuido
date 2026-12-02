@@ -9,7 +9,6 @@ public sealed class SipCallsAdapter(CallService svc) : ISipCalls
 {
     public Task RegisterAsync(string number, CancellationToken ct) => svc.RegisterExtensionAsync(number, ct);
 
-    // Chamada SIP = ramais de verdade querendo conversar: pede áudio num nó de mídia (se AUDIO_RELAY_ENABLED)
     public Task<string> CreateCallAsync(string caller, string callee, CancellationToken ct) =>
         svc.RequestCallAsync(caller, callee, audio: true, ct);
 

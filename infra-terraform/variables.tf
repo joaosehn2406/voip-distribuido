@@ -1,7 +1,3 @@
-########################################
-# Geral
-########################################
-
 variable "project" {
   description = "Prefixo usado no nome de todos os recursos."
   type        = string
@@ -38,10 +34,6 @@ variable "ministack_internal_endpoint" {
   default     = "http://ministack:4566"
 }
 
-########################################
-# Softphones de verdade (MicroSIP, Linphone)
-########################################
-
 variable "lan_ip" {
   description = <<-EOT
     IP desta máquina na rede dos softphones (ex.: 192.168.0.10). Definido, a entrada SIP (sip_entry_service) e os
@@ -56,10 +48,6 @@ variable "lan_ip" {
     error_message = "lan_ip precisa ser um endereço IPv4 (ex.: 192.168.0.10)."
   }
 }
-
-########################################
-# Cenários de falha da apresentação (scripts em ../demo/)
-########################################
 
 variable "demo" {
   description = <<-EOT
@@ -98,10 +86,6 @@ variable "demo" {
   }
 }
 
-########################################
-# Rede
-########################################
-
 variable "vpc_cidr" {
   description = "CIDR da VPC."
   type        = string
@@ -137,10 +121,6 @@ variable "db_multi_az" {
   default     = true
 }
 
-########################################
-# Escala do serviço de Ramal pela demanda
-########################################
-
 variable "ramal_scaling" {
   description = <<-EOT
     A Central ajusta o número de réplicas do serviço de Ramal pela demanda de chamadas (ECS UpdateService):
@@ -170,10 +150,6 @@ variable "service_discovery_namespace" {
   default     = "voip.internal"
 }
 
-########################################
-# Fila de eventos (Central -> Auditoria)
-########################################
-
 variable "events_queue_name" {
   description = "Nome da fila das chamadas encerradas (evento call.completed). A DLQ recebe o sufixo -dlq."
   type        = string
@@ -197,10 +173,6 @@ variable "events_max_receive_count" {
   type        = number
   default     = 5
 }
-
-########################################
-# Entrada SIP pela internet (opcional, AWS real)
-########################################
 
 variable "enable_sip_nlb" {
   description = "Cria um NLB público na frente do serviço SIP. Libere os IPs dos ramais em services.<sip>.ingress_cidrs."
@@ -233,10 +205,6 @@ variable "sip_nlb_health_check" {
     path     = "/health"
   }
 }
-
-########################################
-# Banco: um RDS, uma database + usuário por microsserviço
-########################################
 
 variable "databases" {
   description = "Databases no RDS compartilhado. Cada uma tem usuário próprio, que não conecta nas outras."
@@ -275,10 +243,6 @@ variable "db_init_image" {
   default     = "public.ecr.aws/docker/library/postgres:16-alpine"
 }
 
-########################################
-# DynamoDB
-########################################
-
 variable "calls_table_name" {
   description = "Tabela DynamoDB das chamadas encerradas (a Auditoria faz upsert aqui)."
   type        = string
@@ -296,10 +260,6 @@ variable "media_nodes_table_name" {
   type        = string
   default     = "media-nodes"
 }
-
-########################################
-# Nós de mídia (relay RTP persistente)
-########################################
 
 variable "media" {
   description = <<-EOT
@@ -373,10 +333,6 @@ variable "media" {
     error_message = "media.stale_seconds precisa ser maior que media.heartbeat_seconds."
   }
 }
-
-########################################
-# ECS
-########################################
 
 variable "cpu_architecture" {
   description = "X86_64 ou ARM64. Deixe null no MiniStack para usar a arquitetura da sua máquina."

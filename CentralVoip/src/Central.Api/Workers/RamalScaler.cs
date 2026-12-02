@@ -7,14 +7,6 @@ using Npgsql;
 
 namespace Central.Api.Workers;
 
-/// <summary>
-/// Sobe e desce réplicas do serviço de Ramal conforme a demanda de chamadas (RAMAL_SCALER_ENABLED).
-/// Regra: uma réplica para cada RAMAL_SCALER_CALLS_PER_TASK chamadas em andamento, entre MIN e MAX.
-/// Duas pessoas conversando = 1 réplica; outra conversa começa = sobe mais uma. Para subir, reage na hora;
-/// para descer, espera a demanda ficar baixa por RAMAL_SCALER_SCALE_IN_SECONDS (sem ficar oscilando).
-/// Só uma réplica da Central decide por vez (advisory lock no Postgres); se ela cair, outra assume.
-/// O mínimo nunca é zero: o Ramal autoriza a chamada antes de ela tocar, e uma JVM fria não cabe no prazo de 3 s.
-/// </summary>
 public sealed class RamalScaler(NpgsqlDataSource ds, IAmazonECS ecs, CentralOptions options, ILogger<RamalScaler> log)
     : BackgroundService
 {
@@ -31,11 +23,10 @@ public sealed class RamalScaler(NpgsqlDataSource ds, IAmazonECS ecs, CentralOpti
         {
             try
             {
-                // Conexão dedicada: o lock vive enquanto ela viver
                 await using var conn = await ds.OpenConnectionAsync(ct);
                 if (!await conn.ExecuteScalarAsync<bool>("SELECT pg_try_advisory_lock(@k)", new { k = LeaderLock }))
                 {
-                    await Task.Delay(options.RamalScalerIntervalMs * 5, ct); // outra réplica decide
+                    await Task.Delay(options.RamalScalerIntervalMs * 5, ct);
                     continue;
                 }
                 log.LogInformation("Esta réplica passou a decidir a escala do Ramal");
@@ -80,7 +71,6 @@ public sealed class RamalScaler(NpgsqlDataSource ds, IAmazonECS ecs, CentralOpti
         }
     }
 
-    /// <summary>Réplicas para a demanda: 1 a cada <paramref name="perTask"/> chamadas, entre <paramref name="min"/> e <paramref name="max"/>.</summary>
     public static int Desired(int activeCalls, int perTask, int min, int max) =>
         Math.Clamp((int)Math.Ceiling(activeCalls / (double)Math.Max(1, perTask)), min, max);
 

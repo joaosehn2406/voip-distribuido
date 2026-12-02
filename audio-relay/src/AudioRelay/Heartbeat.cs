@@ -4,12 +4,6 @@ using Amazon.DynamoDBv2.Model;
 
 namespace AudioRelay;
 
-/// <summary>
-/// Publica o nó na tabela media-nodes (DynamoDB) a cada HeartbeatInterval, e também logo depois de cada
-/// alocação/liberação, para a Central enxergar as portas livres sem esperar o próximo ciclo.
-/// A Central faz Scan, descarta nós com last_heartbeat velho e escolhe o que tem mais portas livres.
-/// Ao encerrar, o nó apaga o próprio item; se morrer sem apagar, o item envelhece (e o TTL o remove).
-/// </summary>
 public sealed class Heartbeat(IAmazonDynamoDB ddb, NodeOptions o, string host, string controlUrl,
     SessionManager sessions, Action<string> log)
 {
@@ -17,7 +11,6 @@ public sealed class Heartbeat(IAmazonDynamoDB ddb, NodeOptions o, string host, s
     private readonly long _startedAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
     private bool _healthy = true;
 
-    /// <summary>Pede um heartbeat fora do ciclo (não acumula: vários pedidos seguidos viram um).</summary>
     public void Poke()
     {
         try { _wake.Release(); } catch (SemaphoreFullException) { }
@@ -62,13 +55,11 @@ public sealed class Heartbeat(IAmazonDynamoDB ddb, NodeOptions o, string host, s
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
         catch (Exception ex)
         {
-            // O áudio das sessões abertas continua; só a Central deixa de ver este nó (até voltar).
             if (_healthy) log($"heartbeat falhou ({ex.GetType().Name}: {ex.Message}); tentando de novo a cada ciclo");
             _healthy = false;
         }
     }
 
-    /// <summary>Encerramento limpo: some da tabela na hora, sem esperar o heartbeat envelhecer.</summary>
     public async Task RemoveAsync()
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
@@ -91,12 +82,12 @@ public sealed class Heartbeat(IAmazonDynamoDB ddb, NodeOptions o, string host, s
         var cfg = new AmazonDynamoDBConfig();
         if (o.AwsEndpointUrl is { } url)
         {
-            cfg.ServiceURL = url;                 // MiniStack (o ECS dele injeta AWS_ENDPOINT_URL)
+            cfg.ServiceURL = url;
             cfg.AuthenticationRegion = o.AwsRegion;
         }
         else cfg.RegionEndpoint = Amazon.RegionEndpoint.GetBySystemName(o.AwsRegion);
         cfg.Timeout = TimeSpan.FromSeconds(3);
         cfg.MaxErrorRetry = 1;
-        return new AmazonDynamoDBClient(cfg);    // AWS real: credenciais da task role
+        return new AmazonDynamoDBClient(cfg);
     }
 }

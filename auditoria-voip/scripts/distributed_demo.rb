@@ -34,15 +34,13 @@ begin
   arn = client.get_queue_attributes(queue_url: url.call(dlq), attribute_names: ["QueueArn"]).attributes.fetch("QueueArn")
   client.create_queue(queue_name: name, attributes: { "VisibilityTimeout" => "2", "RedrivePolicy" => JSON.generate(deadLetterTargetArn: arn, maxReceiveCount: "2") })
 
-  # F2: o processo morre depois do upsert e antes de apagar a mensagem. O efeito fica no DynamoDB,
-  # a mensagem volta para a fila e a reentrega é reconhecida como duplicada (uma chamada só).
   event = make_body.call
   publish.call(event)
   message = wait_for.call { receive.call }
   reader, writer = IO.pipe
   pid = fork do
     reader.close
-    Seahorse::Client::NetHttp::ConnectionPool.pools.each(&:empty!) # conexões do processo pai
+    Seahorse::Client::NetHttp::ConnectionPool.pools.each(&:empty!)
     CallRepository.class_eval do
       alias_method :demo_original_upsert, :upsert
       define_method(:upsert) do |*args, **kwargs|
@@ -77,7 +75,6 @@ begin
   raise "delete recovery failed" unless one_call_one_message.call(event)
   puts "Delete failure after upsert and redelivery: OK"
 
-  # DynamoDB fora do ar: a mensagem fica na fila e entra na reentrega
   event = make_body.call
   publish.call(event)
   message = wait_for.call { receive.call }

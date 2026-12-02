@@ -9,10 +9,6 @@ data "aws_iam_policy_document" "ecs_tasks_assume" {
   }
 }
 
-########################################
-# Execution role (usada pelo agente do ECS: pull de imagem, logs, secrets)
-########################################
-
 resource "aws_iam_role" "execution" {
   name               = "${local.name}-ecs-execution"
   assume_role_policy = data.aws_iam_policy_document.ecs_tasks_assume.json
@@ -57,10 +53,6 @@ resource "aws_iam_role_policy" "execution" {
   policy = data.aws_iam_policy_document.execution.json
 }
 
-########################################
-# Permissões de cada task (o que o código do serviço pode fazer)
-########################################
-
 locals {
   sqs_actions = {
     producer = [
@@ -79,7 +71,6 @@ locals {
 }
 
 locals {
-  # Serviços que precisam de policy na task role: usam a fila, o DynamoDB e/ou alocam áudio nos nós de mídia
   task_policy_services = {
     for name, svc in var.services : name => svc
     if svc.sqs_role != "none" || svc.dynamodb_role != "none" || contains(local.media_allocators, name) || contains(local.ramal_scalers, name)
@@ -99,7 +90,6 @@ data "aws_iam_policy_document" "task" {
     }
   }
 
-  # Produtor: publica o call.completed uma vez no tópico (o SNS entrega uma cópia para cada fila assinante)
   dynamic "statement" {
     for_each = each.value.sqs_role == "producer" ? [1] : []
 
@@ -110,7 +100,6 @@ data "aws_iam_policy_document" "task" {
     }
   }
 
-  # Tabelas citadas em dynamodb_env (ex.: a Auditoria grava/lê a tabela chamadas)
   dynamic "statement" {
     for_each = each.value.dynamodb_role != "none" ? [1] : []
 
@@ -123,7 +112,6 @@ data "aws_iam_policy_document" "task" {
     }
   }
 
-  # Central: escala o serviço de Ramal pela demanda (só esse serviço, só ler e mudar o desiredCount)
   dynamic "statement" {
     for_each = contains(local.ramal_scalers, each.key) ? [1] : []
 
@@ -134,7 +122,6 @@ data "aws_iam_policy_document" "task" {
     }
   }
 
-  # Central: Scan nos heartbeats para escolher o nó de mídia com mais portas livres
   dynamic "statement" {
     for_each = contains(local.media_allocators, each.key) ? [1] : []
 

@@ -4,12 +4,11 @@ using Central.Api.Domain;
 
 namespace Central.Api.Messaging;
 
-/// <summary>Monta o evento call.completed v1 (contracts/call.completed.v1.schema.json).</summary>
 public static class EventFactory
 {
     public static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
     {
-        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull, // campos opcionais são omitidos, nunca null
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
     };
 
     public sealed record Envelope(Guid MessageId, Guid CorrelationId, string Type, int Version, string OccurredAt, CallCompletedPayload Payload);
@@ -21,7 +20,6 @@ public static class EventFactory
 
     public static string Ts(DateTime utc) => DateTime.SpecifyKind(utc, DateTimeKind.Utc).ToString("yyyy-MM-dd'T'HH:mm:ss.ffffff'Z'");
 
-    /// <summary>Duração = segundos de conversa (endedAt - answeredAt, arredondado para baixo); 0 se não atendida.</summary>
     public static int DurationSeconds(CallRow call)
     {
         if (call.Outcome != CallOutcome.Answered || call.AnsweredAt is null || call.EndedAt is null) return 0;

@@ -5,12 +5,8 @@ locals {
 
   register_in_cloud_map = var.enable_service_discovery && local.is_awsvpc
 
-  # Duas tasks juntas não podem existir quando a porta é única no host ou o estado fica em memória
   replace_in_place = var.single_instance || !local.is_awsvpc
 
-  # hostPort só existe fora do awsvpc; campos null são removidos.
-  # MiniStack no modo host: nenhum portMapping (ele viraria port_binding, que o Docker recusa com network_mode=host;
-  # no modo host o container já escuta direto nas portas da máquina).
   port_mappings = !local.is_awsvpc && var.ministack_compat ? [] : [
     for pm in var.port_mappings : {
       for k, v in {
@@ -30,7 +26,6 @@ locals {
     startPeriod = var.health_check.start_period
   }
 
-  # Container de inicialização (0 ou 1): roda, termina e libera o app
   init_containers = [
     for init in(var.init_container == null ? [] : [var.init_container]) : {
       name        = init.name
@@ -74,18 +69,10 @@ locals {
   }
 }
 
-########################################
-# Logs
-########################################
-
 resource "aws_cloudwatch_log_group" "this" {
   name              = "/ecs/${var.name_prefix}/${var.name}"
   retention_in_days = var.log_retention_days
 }
-
-########################################
-# Task role (permissões do código do serviço)
-########################################
 
 data "aws_iam_policy_document" "assume" {
   statement {
@@ -111,10 +98,6 @@ resource "aws_iam_role_policy" "task" {
   policy = var.task_role_policy_json
 }
 
-########################################
-# Task definition
-########################################
-
 resource "aws_ecs_task_definition" "this" {
   family                   = local.family
   requires_compatibilities = [local.launch_type]
@@ -124,11 +107,6 @@ resource "aws_ecs_task_definition" "this" {
   execution_role_arn       = var.execution_role_arn
   task_role_arn            = aws_iam_role.task.arn
 
-  # Campos null (command, stopTimeout, healthCheck, dependsOn) são removidos do JSON.
-  # O app vem ANTES do db-init: na AWS a ordem não importa (vale o dependsOn), mas o MiniStack
-  # sobe os containers na ordem da lista e usa o IP do primeiro como IP da task (é o que vai
-  # para o target group do ALB emulado). Com o db-init primeiro, o ALB apontava para o IP dele,
-  # que é liberado quando ele termina e acaba reaproveitado por outra task.
   container_definitions = jsonencode(concat(
     [{ for k, v in local.container : k => v if v != null }],
     local.init_containers,
@@ -144,17 +122,12 @@ resource "aws_ecs_task_definition" "this" {
   }
 }
 
-########################################
-# Service discovery (central.voip.internal, auditoria.voip.internal...)
-########################################
-
 resource "aws_service_discovery_service" "this" {
   count = local.register_in_cloud_map ? 1 : 0
 
   name          = var.name
   force_destroy = true
 
-  # O MiniStack exige o NamespaceId no topo da requisição; na AWS o padrão é só dentro do dns_config.
   namespace_id = var.top_level_namespace_id ? var.service_discovery_namespace_id : null
 
   dns_config {
@@ -167,10 +140,6 @@ resource "aws_service_discovery_service" "this" {
     }
   }
 }
-
-########################################
-# ECS service
-########################################
 
 resource "aws_ecs_service" "this" {
   name            = var.name
@@ -192,8 +161,6 @@ resource "aws_ecs_service" "this" {
     rollback = true
   }
 
-  # No MiniStack vai também no modo host: sem isso ele devolve networkConfiguration = {} e o provider AWS 6.x
-  # quebra (nil pointer em flattenNetworkConfiguration). O MiniStack ignora o bloco no modo host.
   dynamic "network_configuration" {
     for_each = local.is_awsvpc || var.ministack_compat ? [1] : []
 

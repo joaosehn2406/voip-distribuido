@@ -1,4 +1,3 @@
--- Cadastro de ramais: este serviço é o dono dessa informação.
 CREATE TABLE extensions (
     number               VARCHAR(20)  PRIMARY KEY,
     owner                VARCHAR(120) NOT NULL,
@@ -9,11 +8,6 @@ CREATE TABLE extensions (
     updated_at           TIMESTAMPTZ  NOT NULL DEFAULT now()
 );
 
--- Uma linha por chamada que a Central pediu para abrir (passo da saga).
---   open     : chamada autorizada e em andamento
---   released : chamada encerrada ou compensada
--- 'released' sem caller/callee = a compensação chegou antes da abertura (rede lenta);
--- a abertura atrasada é recusada, então nenhum ramal fica preso.
 CREATE TABLE call_sessions (
     call_id     VARCHAR(100) PRIMARY KEY,
     caller      VARCHAR(20)  REFERENCES extensions (number),

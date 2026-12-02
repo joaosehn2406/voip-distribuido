@@ -1,5 +1,3 @@
-# Sobe Postgres da Central + MiniStack (SQS) + criação das filas + Central.
-# Réplicas (R4/F8):  docker compose up --build --scale central=3
 services:
   central-db:
     image: postgres:16
@@ -16,7 +14,7 @@ services:
       retries: 20
 
   ministack:
-    image: ministackorg/ministack:latest   # alinhar com a imagem usada no compose da Auditoria
+    image: ministackorg/ministack:latest
     ports:
       - "4566:4566"
 
@@ -50,7 +48,6 @@ services:
       AWS_ACCESS_KEY_ID: test
       AWS_SECRET_ACCESS_KEY: test
       SQS_QUEUE_NAME: ${SQS_QUEUE_NAME:-call-completed}
-      # Dependência instável simulada (R5): altere e suba de novo para os cenários F1/F7
       MEDIA_LATENCY_MS: ${MEDIA_LATENCY_MS:-200}
       MEDIA_FAILURE_RATE: ${MEDIA_FAILURE_RATE:-0}
       MEDIA_TIMEOUT_MS: ${MEDIA_TIMEOUT_MS:-3000}
@@ -64,8 +61,6 @@ services:
       retries: 10
       start_period: 10s
 
-  # Porta de entrada SIP real (UDP 5060) para os MicroSIP. Mesma imagem e mesmo banco da Central,
-  # mas só UMA instância (a porta UDP é única). A Central acima escala à vontade (workers/HTTP).
   central-sip:
     build:
       context: .
@@ -88,7 +83,6 @@ services:
       RING_TIMEOUT_SECONDS: ${RING_TIMEOUT_SECONDS:-30}
       SIP_ENABLED: "true"
       SIP_PORT: "5060"
-      # IP desta máquina na rede dos MicroSIP (ex.: 192.168.0.10). Se todos estiverem no mesmo PC, 127.0.0.1.
       SIP_PUBLIC_HOST: ${SIP_PUBLIC_HOST:-127.0.0.1}
     ports:
       - "5060:5060/udp"

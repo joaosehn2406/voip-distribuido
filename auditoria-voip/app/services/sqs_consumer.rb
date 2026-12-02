@@ -2,8 +2,6 @@ require "aws-sdk-sqs"
 require "json"
 
 class SqsConsumer
-  # demo_delay: segundos entre aplicar o efeito e confirmar a mensagem (DEMO_DELAY_SECONDS, só para a
-  # demonstração do F2: dá tempo de matar o consumidor com o efeito gravado e a mensagem ainda não apagada).
   def initialize(client:, queue_url:, logger:, health: nil, visibility_timeout: 120, random: Random.new,
     processor: CallCompletedProcessor, demo_delay: 0)
     @client, @queue_url, @logger = client, queue_url, logger
@@ -59,8 +57,6 @@ class SqsConsumer
       "call_id=#{call_id_of(body)} error=#{e.class} detail=#{e.message.to_s[0, 200].inspect}")
   end
 
-  # Com o fanout pelo SNS a assinatura usa raw delivery (o corpo é o envelope). Se vier embrulhado mesmo assim
-  # (assinatura sem raw delivery), usa o "Message" da notificação.
   def self.unwrap(body)
     data = JSON.parse(body)
     data.is_a?(Hash) && data["Type"] == "Notification" && data["Message"].is_a?(String) ? data["Message"] : body

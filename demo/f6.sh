@@ -1,10 +1,4 @@
 #!/usr/bin/env bash
-# F6 — Broker fora do ar: o MiniStack (SQS, DynamoDB e o ALB do ramal) sai da rede por 30 s.
-#   ./demo/f6.sh [segundos]   (padrão 30)
-#
-# Por que desconectar da rede e não "docker stop ministack": no MiniStack o broker mora junto com o resto da
-# "AWS" emulada (ECS, RDS, DynamoDB). Parar o container derruba as tasks e o Postgres do RDS e perde dados.
-# Tirar da rede deixa tudo rodando e, para os serviços, o broker simplesmente some (como uma queda de rede).
 source "$(dirname "$0")/lib.sh"
 preparar
 PARADO=${1:-30}
@@ -26,7 +20,7 @@ IP=$(ministack_ip)
 [ -n "$IP" ] || { falha "MiniStack nao esta conectado a sip-local antes do F6"; fim; }
 echo "$IP" > /tmp/voip-demo-ministack-ip
 volta() { reconectar_ministack "$IP"; }
-trap volta EXIT   # se o script for interrompido, o MiniStack volta para a rede
+trap volta EXIT
 
 T=$(agora)
 passo "Provocando: docker network disconnect sip-local ministack (IP $IP)"

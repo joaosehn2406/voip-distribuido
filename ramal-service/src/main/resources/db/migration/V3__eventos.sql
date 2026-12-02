@@ -1,14 +1,9 @@
--- Este serviço também CONSOME o evento call.completed (tópico SNS chamadas-encerradas -> fila própria).
-
--- Inbox: cada messageId processado, gravado na MESMA transação do efeito (R1).
--- Repetição do mesmo messageId = duplicata (nada é reaplicado).
 CREATE TABLE processed_events (
     message_id   UUID        PRIMARY KEY,
     call_id      TEXT        NOT NULL,
     processed_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
--- Estatísticas por ramal, alimentadas só pelos eventos (contadores comutativos: a ordem de entrega não importa).
 CREATE TABLE extension_stats (
     number         TEXT        PRIMARY KEY,
     calls_made     INT         NOT NULL DEFAULT 0,

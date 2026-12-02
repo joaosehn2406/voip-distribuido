@@ -1,6 +1,3 @@
-# Um security group por microsserviço + um para o banco.
-# As regras de entrada são geradas a partir de var.services (ingress_from_services / ingress_cidrs).
-
 locals {
   sg_rules_from_services = merge([
     for name, svc in var.services : merge([
@@ -42,15 +39,6 @@ resource "aws_security_group" "service" {
 
   tags = { Name = "${local.name}-${each.key}" }
 }
-
-# --- Saída mínima: cada serviço só sai para o que usa ---
-#   443/tcp  -> APIs da AWS (SQS, SNS, DynamoDB, ECS, Secrets Manager, ECR, logs), pelo NAT da zona
-#   5432/tcp -> só o security group do banco (quem tem database)
-#   porta do serviço chamado -> só o security group dele (ex.: central -> ramal 8080)
-#   porta de controle dos nós de mídia -> só o security group dos nós (quem aloca áudio)
-#   UDP -> só a rede dos ramais, e só na entrada SIP (INVITE/BYE encaminhados aos softphones)
-#   4566/tcp -> o MiniStack, só no ambiente local
-# O DNS da VPC (AmazonProvidedDNS) não passa pelos security groups.
 
 locals {
   sg_egress = merge(
@@ -129,10 +117,6 @@ resource "aws_vpc_security_group_ingress_rule" "from_cidrs" {
   to_port           = each.value.to
 }
 
-# --- Banco ---
-
-# Rede: só serviços com database chegam na porta 5432.
-# Isolamento entre serviços: no próprio Postgres (cada usuário só conecta na sua database).
 resource "aws_security_group" "db" {
   name        = "${local.name}-db"
   description = "PostgreSQL compartilhado - so os servicos com database"

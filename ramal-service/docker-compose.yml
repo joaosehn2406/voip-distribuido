@@ -1,4 +1,3 @@
-# Sobe só o serviço de ramal com o banco dele (para desenvolver e testar isolado).
 services:
   ramal-db:
     image: postgres:16

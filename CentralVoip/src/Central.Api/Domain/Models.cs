@@ -2,12 +2,12 @@ namespace Central.Api.Domain;
 
 public static class CallStatus
 {
-    public const string Requested = "requested";   // aceito (202), aguardando processamento
-    public const string Connecting = "connecting"; // ramais reservados, abrindo sessão de mídia
-    public const string Ringing = "ringing";       // chamando o destino
-    public const string InCall = "in_call";        // atendida
-    public const string Completed = "completed";   // encerrada (ver Outcome)
-    public const string Failed = "failed";         // não completou; passos desfeitos
+    public const string Requested = "requested";
+    public const string Connecting = "connecting";
+    public const string Ringing = "ringing";
+    public const string InCall = "in_call";
+    public const string Completed = "completed";
+    public const string Failed = "failed";
 }
 
 public static class CallOutcome
@@ -33,10 +33,9 @@ public sealed class CallRow
     public DateTime? RingDeadline { get; set; }
     public DateTime UpdatedAt { get; set; }
 
-    // Áudio pelo nó de mídia (sessão da chamada no media-1/media-2)
-    public bool Audio { get; set; }              // a chamada quer áudio (chamadas SIP; na API HTTP é opcional)
-    public string? AudioNode { get; set; }       // nó escolhido (o de mais portas livres no Scan)
-    public string? AudioNodeUrl { get; set; }    // API de controle do nó: gravada assim que a sessão abre (para compensar)
+    public bool Audio { get; set; }
+    public string? AudioNode { get; set; }
+    public string? AudioNodeUrl { get; set; }
     public string? AudioHost { get; set; }
     public int? AudioPortA { get; set; }
     public int? AudioPortB { get; set; }
